@@ -37,7 +37,7 @@ All 15 upstream options are read under `torchmaster.<key>` and reload live on co
 ## Compatibility & Verification
 
 - **Minecraft:** `26.4.1` (standalone vanilla, no Forge/NeoForge/Fabric/Quilt).
-- **Marrow:** `sdk: "^0.3.7"` (requires Marrow `v0.3.8+` / post-`v0.3.7` runtime `42f2c509+`, `SDK_SCHEMA_HASH = 0x0B4908A82CFC5FD9`).
+- **Marrow:** `sdk: "^0.3.8"` (Marrow `v0.3.8+` / `v0.3.9`, `include_c_tags: true` auto-bundles conventional `c:*` tags).
 - **Parity matrix:** [`PARITY.md`](PARITY.md) (`58` `done`, `1` documented `n/a`).
 - **Tests:** `12/12` `marrow test` unit and `SimHost` tests; `706/706` live E2E checks across `tests/e2e/01_smoke.json` (`366/366`, including save/quit/relaunch), `02_ultrawide.json` (`101/101` at `3440x1440`), `03_spawn_blocking.json` (`221/221`), and `04_nonop.json` (`18/18`).
 
