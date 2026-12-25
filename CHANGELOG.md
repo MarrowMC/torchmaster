@@ -2,6 +2,21 @@
 
 All notable changes to the unofficial Marrow port of Torchmaster are documented here.
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- **Standalone Recipe Tag Bundling**: Torchmaster now declares `include_c_tags: true` in `marrow.blood`, so standalone builds and registry `.clot` packs automatically bundle all 320 conventional `c:*` tags for its crafting recipes without extra CLI flags. ([#2](https://github.com/MarrowMC/torchmaster/pull/2))
+
+### Core & Runtime
+
+#### Bug fixes
+
+- Added `include_c_tags: true` to `marrow.blood` so `marrow fuse` automatically bundles Marrow's 320 built-in conventional `c:*` tags (covering `#c:gems/diamond`, `#c:storage_blocks/gold`, `#c:glass_panes`, `#c:dyes/black`, `#c:ingots/gold`, `#c:dusts/glowstone`, and `#c:glass_blocks`) without passing `--include-c-tags`, merging cleanly with `data/c/tags/item/*.json` (`replace: false`). ([#2](https://github.com/MarrowMC/torchmaster/pull/2))
+- Bumped the manifest version to `0.0.2` and minimum SDK constraint to `^0.3.8` for Marrow `v0.3.8+` and `v0.3.9` compatibility. ([#2](https://github.com/MarrowMC/torchmaster/pull/2))
+
+**Full Changelog**: https://github.com/MarrowMC/torchmaster/compare/v0.0.1...v0.0.2
+
 ## 2026-12-25 v0.0.1
 
 ### Highlights
