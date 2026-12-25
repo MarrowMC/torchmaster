@@ -184,6 +184,16 @@ pub enum SpawnCheckKind {
     VillageSiege
 }
 
+/// Converts a raw `marrow.SPAWN_KIND_*` discriminant (`0..=3`) into `SpawnCheckKind`.
+@budget(max_heap_allocs: 0)
+pub fn spawn_check_kind_from_u8(kind: u8) -> Option<SpawnCheckKind> {
+    if kind == marrow.SPAWN_KIND_CHECK { return .Some(.Check) }
+    if kind == marrow.SPAWN_KIND_PHANTOM { return .Some(.Phantom) }
+    if kind == marrow.SPAWN_KIND_PATROL { return .Some(.Patrol) }
+    if kind == marrow.SPAWN_KIND_VILLAGE_SIEGE { return .Some(.VillageSiege) }
+    .None
+}
+
 /// Prior spawn-event decision from earlier mods in dispatch order.
 @derive(Copy, Eq)
 pub enum SpawnPriorResult {
@@ -431,6 +441,34 @@ pub fn populate_filter_from_categories(
             mega_torch_default_blocks_category(cats[i])
         } else {
             dread_lamp_default_blocks_category(cats[i])
+        }
+        if keep {
+            let _: bool = f.register_entity(ids[i])
+        }
+        i += 1u64
+    }
+    f.categories_populated = true
+}
+
+/// Populates `f` from `Data.registry_ids("minecraft:entity_type")` and the 1:1-aligned
+/// packed bytes returned by `Data.entity_type_categories` (matching upstream `VanillaCompat`).
+pub fn populate_filter_from_packed_categories(
+    mut f: EntityFilterList,
+    ids: [str],
+    packed: [u8],
+    for_mega_torch: bool,
+) {
+    f.clear()
+    let n: u64 = if ids.len() < packed.len() { ids.len() } else { packed.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = packed[i]
+        let ord: u8 = b & marrow.ENT_CAT_ORDINAL_MASK
+        let friendly: bool = (b & marrow.ENT_CAT_FLAG_FRIENDLY) != 0u8
+        let keep: bool = if for_mega_torch {
+            !friendly
+        } else {
+            ord != marrow.MOB_CAT_MISC && friendly
         }
         if keep {
             let _: bool = f.register_entity(ids[i])

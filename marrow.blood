@@ -4,9 +4,18 @@ Mod {
     id: "torchmaster"
     name: "Torchmaster (Unofficial Marrow Port)"
     version: "0.0.1"
+    description: "Adds the Mega Torch, Dread Lamp, Feral Flare Lantern, and Frozen Pearl to block unwanted mob spawns and light up large dark spaces. Unofficial Marrow port of Xalcon/TorchMaster."
     side: .Both
-    sdk: "^0.3.6"
+    sdk: "^0.3.7"
     mc: ["26.4.1"]
+    license: "MIT"
+    authors: ["MarrowMC", "Xalcon (upstream)"]
+    repo: "https://github.com/MarrowMC/torchmaster"
+    homepage: "https://github.com/MarrowMC/torchmaster"
+    issues: "https://github.com/MarrowMC/torchmaster/issues"
+    icon: "assets/torchmaster/icon.png"
+    namespaces: ["torchmaster"]
+    has_config_screen: false
     caps: [.Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
     hooks: [
         .Init,
@@ -28,6 +37,21 @@ Mod {
         .ItemAction,
         .ConfigReload,
         .CommandExec,
+        .ItemTooltip,
+        .EntitySpawn,
+    ]
+    commands: [
+        Command {
+            name: "torchmaster"
+            side: .Server
+            perm_level: 2
+            executable: true
+            children: [
+                "torchdump",
+                "entitydump",
+                "try_setup_siege",
+            ]
+        }
     ]
     deps: []
 }

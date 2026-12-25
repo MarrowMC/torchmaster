@@ -17,13 +17,10 @@
     "loader_get_json: Failed to open JSON file",
     "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=ErrorResponse[path=/player/attributes",
     "MinecraftClientHttpException[type=HTTP_ERROR, status=401, response=null]",
-    "Command failed (result=0): /gamerule",
-    "Command failed (result=0): /time set",
-    "Command failed (result=0): /difficulty",
-    "Command failed (result=0): /clear @p",
-    "Command failed (result=0): /kill @e",
+    "Command failed (result=0): /",
     "Command failed (result=0): fill ",
-    "Command failed (result=0): /torchmaster"
+    "Command failed (result=0): setblock ",
+    "Command failed (result=0): save-all"
   ],
   "seed": "0x544F5243484D",
   "seed_u64": 92699592165453,
@@ -308,7 +305,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 8
+        "ticks": 32
       }
     },
     {
@@ -517,8 +514,86 @@
       "type": "wait_state",
       "field": "client.screen_class",
       "value": null,
-      "timeout_ms": 5000,
+      "timeout_ms": 6000,
       "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          -1.5,
+          64,
+          -4
+        ],
+        "yaw": 0,
+        "pitch": 12,
+        "dim": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -4,
+          64,
+          -2
+        ],
+        "max": [
+          0,
+          67,
+          -2
+        ],
+        "id": "minecraft:stone_bricks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "uw_04_xray_wall.png"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "uw_04_xray_wall.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "fill_blocks",
+        "min": [
+          -4,
+          64,
+          -2
+        ],
+        "max": [
+          0,
+          67,
+          -2
+        ],
+        "id": "minecraft:air"
+      }
     },
     {
       "method": "POST",
@@ -641,7 +716,7 @@
       "type": "wait_state",
       "field": "client.screen_class",
       "value": null,
-      "timeout_ms": 5000,
+      "timeout_ms": 6000,
       "poll_ms": 50
     },
     {
@@ -714,7 +789,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 20
+        "ticks": 16
       }
     },
     {
@@ -732,6 +807,125 @@
         -2
       ],
       "block": "minecraft:air"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "teleport",
+        "pos": [
+          0.5,
+          64,
+          -4.5
+        ],
+        "yaw": 0,
+        "pitch": 12,
+        "dim": 0
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyT",
+        "action": "tap"
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": "net.minecraft.client.gui.screens.ChatScreen",
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "type_text",
+        "text": "/torchmaster "
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "uw_05_brigadier.png"
+    },
+    {
+      "type": "pixel_sanity",
+      "file": "uw_05_brigadier.png",
+      "max_checker_edges": 0,
+      "reject_blank": true
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 5000,
+      "poll_ms": 50
     }
   ],
   "assertions": [

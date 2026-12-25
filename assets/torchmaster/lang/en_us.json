@@ -47,5 +47,5 @@
   "torchmaster.command.permission_denied": "You do not have permission to use this command",
   "torchmaster.command.usage": "Usage: /torchmaster <torchdump|entitydump|try_setup_siege>",
   "torchmaster.command.try_setup_siege.attempting": "Attempting village siege",
-  "torchmaster.command.try_setup_siege.unavailable": "Village siege trigger is not available on this Marrow runtime"
+  "torchmaster.command.try_setup_siege.unavailable": "try_setup_siege is a debug-only command and is unavailable on Marrow. Village siege blocking still works automatically."
 }

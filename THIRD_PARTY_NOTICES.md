@@ -16,6 +16,8 @@ This repository is an **unofficial Marrow port** of **Torchmaster** written from
 
 ## Included Upstream Assets (MIT)
 
+- Mod icon (original Xalcon artwork, copied from upstream `torchmaster.png`):
+  - `assets/torchmaster/icon.png`
 - Block textures (original Xalcon pixel art):
   - `assets/torchmaster/textures/block/megatorch.png`
   - `assets/torchmaster/textures/block/megatorch_top.png`
