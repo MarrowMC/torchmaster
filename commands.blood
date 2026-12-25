@@ -1,0 +1,109 @@
+namespace torchmaster
+
+// `/torchmaster` command parser and permission policy matching upstream
+// `CommandTorchmaster.java` (`mc/1.21.1` v21.1.14):
+// - `/torchmaster`                 (perm_level >= 2, no-op returning 0 / usage)
+// - `/torchmaster torchdump`       (perm_level >= 2, dumps all registered torches/lamps per dimension)
+// - `/torchmaster entitydump`      (perm_level >= 2, dumps registered entities + Dread Lamp & Mega Torch filters)
+// - `/torchmaster try_setup_siege` (perm_level >= 2, awaits `TM-GAP-05` non-reflective siege trigger)
+
+/// Minimum vanilla permission level required for `/torchmaster` (`2` = `COMMANDS_GAMEMASTER`, matching `hasPermission(2)`).
+pub const CMD_REQUIRED_PERM: u8 = 2u8
+/// Maximum accepted raw command text length in bytes.
+pub const CMD_MAX_BYTES: u64 = 256u64
+
+/// Parsed `/torchmaster` command invocation.
+@derive(Copy, Eq)
+pub enum TmCommand {
+    /// Not a `/torchmaster` command (pass through to vanilla and other mods).
+    NotOurs
+    /// Bare `/torchmaster` (upstream `.executes(ctx -> 0)`).
+    Root
+    /// `/torchmaster torchdump`.
+    TorchDump
+    /// `/torchmaster entitydump`.
+    EntityDump
+    /// `/torchmaster try_setup_siege`.
+    TrySetupSiege
+    /// Recognized `/torchmaster` root with unknown subcommand or extra arguments.
+    InvalidUsage
+}
+
+/// Returns the minimum permission level (`0..=4`) required for `cmd`.
+@budget(max_heap_allocs: 0)
+pub fn command_required_perm(cmd: TmCommand) -> u8 {
+    match cmd {
+        .NotOurs => 0u8,
+        _ => CMD_REQUIRED_PERM,
+    }
+}
+
+/// Returns `true` when `perm_level` (`0..=4`) is permitted to run `cmd`.
+/// Fails closed if `perm_level > 4`.
+@budget(max_heap_allocs: 0)
+pub fn command_perm_allowed(cmd: TmCommand, perm_level: u8) -> bool {
+    if cmd == .NotOurs {
+        return true
+    }
+    perm_level >= CMD_REQUIRED_PERM && perm_level <= 4u8
+}
+
+priv fn split_cmd_ws(s: str, max_tokens: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n && out.len() < max_tokens {
+        while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        while i < n && s.byte(i) != ' ' && s.byte(i) != '\t' {
+            i += 1u64
+        }
+        if s.is_char_boundary(start) && s.is_char_boundary(i) {
+            let tok: str = s[start..i].clone()
+            out.push(move tok)
+        }
+    }
+    out
+}
+
+/// Parses a raw `CommandEvent.text` string (with or without a single leading `/`).
+pub fn parse_tm_command(raw: str) -> TmCommand {
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return .NotOurs
+    }
+    if t.len() > CMD_MAX_BYTES {
+        // Still intercept and reject oversized `/torchmaster ...` inputs cleanly.
+        if t.starts_with("torchmaster ") || t.starts_with("/torchmaster ") {
+            return .InvalidUsage
+        }
+        return .NotOurs
+    }
+    let body: str = if t.byte(0u64) == '/' { t[1u64..t.len()].clone() } else { t }
+    let toks: Vec<str> = split_cmd_ws(body, 4u64)
+    if toks.is_empty() || toks[0u64] != TM_NS {
+        return .NotOurs
+    }
+    if toks.len() == 1u64 {
+        return .Root
+    }
+    if toks.len() != 2u64 {
+        return .InvalidUsage
+    }
+    let sub: str = toks[1u64]
+    if sub == "torchdump" {
+        return .TorchDump
+    }
+    if sub == "entitydump" {
+        return .EntityDump
+    }
+    if sub == "try_setup_siege" {
+        return .TrySetupSiege
+    }
+    .InvalidUsage
+}

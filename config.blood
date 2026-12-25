@@ -1,0 +1,273 @@
+namespace torchmaster
+
+// Validated configuration matching upstream `ITorchmasterConfig` and
+// `TorchmasterNeoforgeConfig` (canonical defaults and bounds, plus
+// `enableDebugLogging` matching `-Dtorchmaster.enableDebugLogging=1`).
+//
+// Keys are stored under `torchmaster.<option>` via `marrow.Save.cfg_get`.
+// All parsers are fail-closed, bounded, and never trap on malformed input.
+
+/// Maximum number of override entries accepted per filter list.
+pub const MAX_OVERRIDE_ENTRIES: u64 = 1024u64
+/// Maximum byte length of a serialized override list config string.
+pub const MAX_OVERRIDE_RAW_BYTES: u64 = 65_536u64
+/// Maximum byte length of a single override entry (e.g. `"+minecraft:zombie"`).
+pub const MAX_OVERRIDE_ENTRY_BYTES: u64 = 128u64
+
+/// Maximum Feral Flare Lantern light-count hardcap (`Short.MAX_VALUE`).
+pub const MAX_FERAL_FLARE_HARDCAP: i32 = 32_767i32
+/// Maximum Feral Flare Lantern radius (matches upstream NeoForge `127`).
+pub const MAX_FERAL_FLARE_RADIUS: i32 = 127i32
+/// Maximum Frozen Pearl durability config value (`Short.MAX_VALUE`).
+pub const MAX_FROZEN_PEARL_DURABILITY: i32 = 32_767i32
+/// Maximum blocking-light radius (`i32::MAX`, matching upstream NeoForge).
+pub const MAX_LIGHT_RADIUS: i32 = 2_147_483_647i32
+
+/// Validated Torchmaster runtime configuration.
+@derive(Eq)
+pub struct TmConfig {
+    /// Show helper tooltips on Torchmaster blocks and items (default `true`).
+    pub beginner_tooltips: bool
+    /// Only block natural spawns (`NATURAL`, `CHUNK_GENERATION`, `PATROL`) when `true` (default `true`).
+    pub block_only_natural_spawns: bool
+    /// Block zombie village sieges inside Mega Torch radius (default `true`).
+    pub block_village_sieges: bool
+    /// Override earlier mods' explicit `ALLOW` spawn-check result (default `false`).
+    pub aggressive_spawn_checks: bool
+    /// Legacy upstream config key retained for config parity (default `true`, no-op without Lycanites).
+    pub lycanites_mobs_block_all: bool
+    /// Cubic half-range of the Mega Torch in blocks (`0..=i32::MAX`, default `64`).
+    pub mega_torch_radius: i32
+    /// Cubic half-range of the Dread Lamp in blocks (`0..=i32::MAX`, default `64`).
+    pub dread_lamp_radius: i32
+    /// Radius in which a Feral Flare Lantern tries to place invisible lights (`1..=127`, default `16`).
+    pub feral_flare_radius: i32
+    /// Ticks between Feral Flare Lantern placement attempts (`1..=i32::MAX`, default `5`).
+    pub feral_flare_tick_rate: i32
+    /// Target minimum block light level below which a light is placed (`0..=15`, default `10`).
+    pub feral_flare_min_light_level: i32
+    /// Maximum invisible lights tracked per Feral Flare Lantern (`0..=32767`, `0` disables, default `255`).
+    pub feral_flare_light_hardcap: i32
+    /// Upstream `frozenPearlDurability` key (`0..=32767`, default `1024`; unused by upstream `v21.1.14` `FrozenPearlItem`).
+    pub frozen_pearl_durability: i32
+    /// Emit verbose spawn-check and lantern diagnostic logs (default `false`).
+    pub enable_debug_logging: bool
+    /// Validated `+ns:path` / `-ns:path` overrides for Mega Torch.
+    pub mega_torch_overrides: Vec<str>
+    /// Validated `+ns:path` / `-ns:path` overrides for Dread Lamp.
+    pub dread_lamp_overrides: Vec<str>
+}
+
+/// Returns the canonical upstream default `TmConfig`.
+pub fn TmConfig.defaults() -> TmConfig {
+    TmConfig {
+        beginner_tooltips: true
+        block_only_natural_spawns: true
+        block_village_sieges: true
+        aggressive_spawn_checks: false
+        lycanites_mobs_block_all: true
+        mega_torch_radius: 64i32
+        dread_lamp_radius: 64i32
+        feral_flare_radius: 16i32
+        feral_flare_tick_rate: 5i32
+        feral_flare_min_light_level: 10i32
+        feral_flare_light_hardcap: 255i32
+        frozen_pearl_durability: 1024i32
+        enable_debug_logging: false
+        mega_torch_overrides: Vec.new<str>()
+        dread_lamp_overrides: Vec.new<str>()
+    }
+}
+
+/// Parses a boolean config string (`true`/`false`/`1`/`0`, case-insensitive ASCII), returning `fallback` on invalid input.
+pub fn parse_cfg_bool(raw: str, fallback: bool) -> bool {
+    let t: str = raw.trim()
+    if t == "true" || t == "TRUE" || t == "True" || t == "1" {
+        return true
+    }
+    if t == "false" || t == "FALSE" || t == "False" || t == "0" {
+        return false
+    }
+    fallback
+}
+
+/// Parses a signed `i32` config string clamped to `[lo, hi]`, returning `fallback` on malformed input.
+pub fn parse_cfg_i32(raw: str, fallback: i32, lo: i32, hi: i32) -> i32 {
+    let t: str = raw.trim()
+    if t.is_empty() || t.len() > 24u64 {
+        return fallback
+    }
+    let parsed: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let .Some(v) = parsed else {
+        return fallback
+    }
+    let lo64: i64 = lo.to_i64()
+    let hi64: i64 = hi.to_i64()
+    if v < lo64 {
+        return lo
+    }
+    if v > hi64 {
+        return hi
+    }
+    v.to_i32()
+}
+
+/// Parses an override list from either bracketed quoted syntax (`["+minecraft:pig", "-minecraft:creeper"]`)
+/// or plain comma/semicolon-separated syntax (`+minecraft:pig,-minecraft:creeper`).
+///
+/// Returns raw trimmed non-empty tokens (up to `MAX_OVERRIDE_ENTRIES`); callers pass them to
+/// `EntityFilterList.apply_overrides` which validates `[+-][a-z0-9_-]+:[a-z0-9_-]+` and registry membership.
+pub fn parse_override_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if raw.is_empty() || raw.len() > MAX_OVERRIDE_RAW_BYTES {
+        return out
+    }
+    let t: str = raw.trim()
+    if t.is_empty() {
+        return out
+    }
+    let start: u64 = 0u64
+    let end: u64 = t.len()
+    if end >= 2u64 && t.byte(0u64) == '[' && t.byte(end - 1u64) == ']' {
+        start = 1u64
+        end -= 1u64
+    }
+    let i: u64 = start
+    while i < end && out.len() < MAX_OVERRIDE_ENTRIES {
+        // Skip whitespace and separators.
+        while i < end {
+            let b: u8 = t.byte(i)
+            if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' || b == ';' {
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if i >= end {
+            break
+        }
+        let first: u8 = t.byte(i)
+        if first == '"' || first == '\'' {
+            let quote: u8 = first
+            i += 1u64
+            let tok_start: u64 = i
+            while i < end && t.byte(i) != quote {
+                i += 1u64
+            }
+            let tok_end: u64 = i
+            if i < end && t.byte(i) == quote {
+                i += 1u64
+            } else {
+                // Unterminated quote: stop fail-closed without keeping the partial token.
+                break
+            }
+            if tok_end > tok_start && (tok_end - tok_start) <= MAX_OVERRIDE_ENTRY_BYTES {
+                if t.is_char_boundary(tok_start) && t.is_char_boundary(tok_end) {
+                    let s: str = t[tok_start..tok_end].trim()
+                    if !s.is_empty() {
+                        out.push(move s)
+                    }
+                }
+            }
+        } else {
+            let tok_start: u64 = i
+            while i < end {
+                let b: u8 = t.byte(i)
+                if b == ',' || b == ';' || b == '\r' || b == '\n' {
+                    break
+                }
+                i += 1u64
+            }
+            let tok_end: u64 = i
+            if tok_end > tok_start && (tok_end - tok_start) <= MAX_OVERRIDE_ENTRY_BYTES {
+                if t.is_char_boundary(tok_start) && t.is_char_boundary(tok_end) {
+                    let s: str = t[tok_start..tok_end].trim()
+                    if !s.is_empty() {
+                        out.push(move s)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Loads and validates `TmConfig` from `marrow.Save.cfg_get` (never persists transient UI keys).
+pub fn load_config() -> TmConfig needs { marrow.Save } {
+    let d: TmConfig = TmConfig.defaults()
+    let mt_raw: str = marrow.Save.cfg_get("torchmaster.megaTorchEntityBlockListOverrides", "")
+    let dl_raw: str = marrow.Save.cfg_get("torchmaster.dreadLampEntityBlockListOverrides", "")
+    TmConfig {
+        beginner_tooltips: parse_cfg_bool(
+            marrow.Save.cfg_get("torchmaster.beginnerTooltips", "true"),
+            d.beginner_tooltips,
+        )
+        block_only_natural_spawns: parse_cfg_bool(
+            marrow.Save.cfg_get("torchmaster.blockOnlyNaturalSpawns", "true"),
+            d.block_only_natural_spawns,
+        )
+        block_village_sieges: parse_cfg_bool(
+            marrow.Save.cfg_get("torchmaster.blockVillageSieges", "true"),
+            d.block_village_sieges,
+        )
+        aggressive_spawn_checks: parse_cfg_bool(
+            marrow.Save.cfg_get("torchmaster.aggressiveSpawnChecks", "false"),
+            d.aggressive_spawn_checks,
+        )
+        lycanites_mobs_block_all: parse_cfg_bool(
+            marrow.Save.cfg_get("torchmaster.lycanitesMobsBlockAll", "true"),
+            d.lycanites_mobs_block_all,
+        )
+        mega_torch_radius: parse_cfg_i32(
+            marrow.Save.cfg_get("torchmaster.megaTorchRadius", "64"),
+            d.mega_torch_radius,
+            0i32,
+            MAX_LIGHT_RADIUS,
+        )
+        dread_lamp_radius: parse_cfg_i32(
+            marrow.Save.cfg_get("torchmaster.dreadLampRadius", "64"),
+            d.dread_lamp_radius,
+            0i32,
+            MAX_LIGHT_RADIUS,
+        )
+        feral_flare_radius: parse_cfg_i32(
+            marrow.Save.cfg_get("torchmaster.feralFlareRadius", "16"),
+            d.feral_flare_radius,
+            1i32,
+            MAX_FERAL_FLARE_RADIUS,
+        )
+        feral_flare_tick_rate: parse_cfg_i32(
+            marrow.Save.cfg_get("torchmaster.feralFlareTickRate", "5"),
+            d.feral_flare_tick_rate,
+            1i32,
+            MAX_LIGHT_RADIUS,
+        )
+        feral_flare_min_light_level: parse_cfg_i32(
+            marrow.Save.cfg_get("torchmaster.feralFlareMinLightLevel", "10"),
+            d.feral_flare_min_light_level,
+            0i32,
+            15i32,
+        )
+        feral_flare_light_hardcap: parse_cfg_i32(
+            marrow.Save.cfg_get("torchmaster.feralFlareLanternLightCountHardcap", "255"),
+            d.feral_flare_light_hardcap,
+            0i32,
+            MAX_FERAL_FLARE_HARDCAP,
+        )
+        frozen_pearl_durability: parse_cfg_i32(
+            marrow.Save.cfg_get("torchmaster.frozenPearlDurability", "1024"),
+            d.frozen_pearl_durability,
+            0i32,
+            MAX_FROZEN_PEARL_DURABILITY,
+        )
+        enable_debug_logging: parse_cfg_bool(
+            marrow.Save.cfg_get("torchmaster.enableDebugLogging", "false"),
+            d.enable_debug_logging,
+        )
+        mega_torch_overrides: parse_override_list(mt_raw)
+        dread_lamp_overrides: parse_override_list(dl_raw)
+    }
+}

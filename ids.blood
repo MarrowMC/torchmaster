@@ -1,0 +1,204 @@
+namespace torchmaster
+
+// Canonical identifiers, registry hashes, screen IDs, network channels, save
+// keys, sound IDs, and overlay palette for the unofficial Marrow port of
+// Torchmaster (Xalcon/TorchMaster, MIT).
+
+/// Canonical Minecraft resource namespace and Marrow mod ID.
+pub const TM_NS: str = "torchmaster"
+
+/// Block/item path for the Mega Torch.
+pub const PATH_MEGATORCH: str = "megatorch"
+/// Block/item path for the Dread Lamp.
+pub const PATH_DREADLAMP: str = "dreadlamp"
+/// Block/item path for the Feral Flare Lantern.
+pub const PATH_FERAL_FLARE_LANTERN: str = "feral_flare_lantern"
+/// Block-only path for the Invisible Light (no item, hidden from creative tab).
+pub const PATH_INVISIBLE_LIGHT: str = "invisible_light"
+/// Standalone item path for the Frozen Pearl.
+pub const PATH_FROZEN_PEARL: str = "frozen_pearl"
+
+/// Full identifier for the Mega Torch.
+pub const ID_MEGATORCH: str = "torchmaster:megatorch"
+/// Full identifier for the Dread Lamp.
+pub const ID_DREADLAMP: str = "torchmaster:dreadlamp"
+/// Full identifier for the Feral Flare Lantern.
+pub const ID_FERAL_FLARE_LANTERN: str = "torchmaster:feral_flare_lantern"
+/// Full identifier for the Invisible Light block.
+pub const ID_INVISIBLE_LIGHT: str = "torchmaster:invisible_light"
+/// Full identifier for the Frozen Pearl item.
+pub const ID_FROZEN_PEARL: str = "torchmaster:frozen_pearl"
+
+/// Creative tab path (`torchmaster:torchmaster`).
+pub const CREATIVE_TAB_PATH: str = "torchmaster"
+/// Creative tab translation key matching upstream `NeoForgePlatformHelper`.
+pub const CREATIVE_TAB_TITLE_KEY: str = "itemGroup.torchmaster"
+
+/// Built-in entity-type registry identifier for `Data.registry_ids`.
+pub const REGISTRY_ENTITY_TYPE: str = "minecraft:entity_type"
+
+/// Sound event played when activating a Frozen Pearl (`SoundEvents.LAVA_EXTINGUISH`).
+pub const SOUND_LAVA_EXTINGUISH: str = "minecraft:block.lava.extinguish"
+/// Frozen Pearl sound volume matching upstream `FrozenPearlItem` (`0.7f`).
+pub const FROZEN_PEARL_SOUND_VOL: f32 = 0.7f32
+/// Frozen Pearl sound pitch matching upstream `FrozenPearlItem` (`0.6f`).
+pub const FROZEN_PEARL_SOUND_PITCH: f32 = 0.6f32
+/// Frozen Pearl cubic clearing half-extent matching upstream `[-15..=15]`.
+pub const FROZEN_PEARL_RADIUS: i32 = 15i32
+
+/// Screen ID for `EntityBlockingLightSettingsScreen` (Mega Torch / Dread Lamp range overlay).
+pub const SCREEN_ID_VOLUME: u16 = 0x5401u16
+/// Screen ID for `FeralFlareLanternScreen` (line-of-sight toggle).
+pub const SCREEN_ID_LANTERN: u16 = 0x5402u16
+
+/// Client-to-server custom payload channel name.
+pub const NET_CHANNEL_C2S: str = "torchmaster:c2s"
+/// Server-to-client custom payload channel name.
+pub const NET_CHANNEL_S2C: str = "torchmaster:s2c"
+
+/// Persistent world save blob key (`"TMSV_W01"`).
+pub const SAVE_KEY_WORLD: u64 = 0x544D_5356_5F57_3031u64
+
+/// Maximum squared interaction reach for `FeralFlareLanternMenu.stillValid` (`64.0`, i.e. 8 blocks).
+pub const LANTERN_REACH_SQ: f64 = 64.0f64
+
+/// Placement cooldown in ticks after toggling Feral Flare Lantern line of sight (matches upstream `100`).
+pub const LANTERN_LOS_COOLDOWN_TICKS: i32 = 100i32
+
+/// Number of volume overlay colors matching upstream `VolumeRendererOverlay.COLORS`.
+pub const VOLUME_COLOR_COUNT: u64 = 12u64
+
+/// Exact 12 upstream `VolumeRendererOverlay.COLORS` encoded as canonical `0xRRGGBBAA`.
+@budget(max_heap_allocs: 0)
+pub fn volume_color_rgba(index: u8) -> u32 {
+    let idx: u8 = index % 12u8
+    if idx == 0u8 { return 0xE539_35FFu32 }  // Red-ish
+    if idx == 1u8 { return 0xFFA0_20FFu32 }  // Orange
+    if idx == 2u8 { return 0xF4D0_3FFFu32 }  // Yellow-ish
+    if idx == 3u8 { return 0xA0FF_20FFu32 }  // Lime
+    if idx == 4u8 { return 0x43A0_47FFu32 }  // Leafy Green
+    if idx == 5u8 { return 0x20FF_A0FFu32 }  // Cyan
+    if idx == 6u8 { return 0x1E88_E5FFu32 }  // Sky Blue
+    if idx == 7u8 { return 0x3F51_B5FFu32 }  // Indigo
+    if idx == 8u8 { return 0xA020_FFFFu32 }  // Violet
+    if idx == 9u8 { return 0xD81B_60FFu32 }  // Magenta
+    if idx == 10u8 { return 0xF062_92FFu32 } // Pink
+    0x9C27_B0FFu32                           // Purple
+}
+
+/// Replaces the alpha byte of a canonical `0xRRGGBBAA` color.
+@budget(max_heap_allocs: 0)
+pub fn rgba_with_alpha(rgba: u32, alpha: u8) -> u32 {
+    (rgba & 0xFFFF_FF00u32) | alpha.to_u32()
+}
+
+/// Precomputed canonical `xxh64("ns:path", 0)` hashes for zero-allocation event matching.
+@derive(Copy, Eq)
+pub struct KnownHashes {
+    /// `xxh64("torchmaster:megatorch", 0)`.
+    pub megatorch: u64
+    /// `xxh64("torchmaster:dreadlamp", 0)`.
+    pub dreadlamp: u64
+    /// `xxh64("torchmaster:feral_flare_lantern", 0)`.
+    pub feral_flare_lantern: u64
+    /// `xxh64("torchmaster:invisible_light", 0)`.
+    pub invisible_light: u64
+    /// `xxh64("torchmaster:frozen_pearl", 0)`.
+    pub frozen_pearl: u64
+    /// `xxh64("minecraft:block.lava.extinguish", 0)`.
+    pub sound_lava_extinguish: u64
+    /// `xxh64("minecraft:entity_type", 0)`.
+    pub registry_entity_type: u64
+    /// `xxh64("minecraft:phantom", 0)`.
+    pub entity_phantom: u64
+    /// `xxh64("minecraft:zombie", 0)`.
+    pub entity_zombie: u64
+    /// `xxh64("minecraft:bucket", 0)`.
+    pub item_bucket: u64
+    /// `xxh64("minecraft:water_bucket", 0)`.
+    pub item_water_bucket: u64
+    /// `xxh64("minecraft:cod_bucket", 0)`.
+    pub item_cod_bucket: u64
+    /// `xxh64("minecraft:salmon_bucket", 0)`.
+    pub item_salmon_bucket: u64
+    /// `xxh64("minecraft:tropical_fish_bucket", 0)`.
+    pub item_tropical_fish_bucket: u64
+    /// `xxh64("minecraft:pufferfish_bucket", 0)`.
+    pub item_pufferfish_bucket: u64
+    /// `xxh64("minecraft:axolotl_bucket", 0)`.
+    pub item_axolotl_bucket: u64
+    /// `xxh64("minecraft:tadpole_bucket", 0)`.
+    pub item_tadpole_bucket: u64
+    /// `marrow.channel_hash("torchmaster:c2s")`.
+    pub ch_c2s: u64
+    /// `marrow.channel_hash("torchmaster:s2c")`.
+    pub ch_s2c: u64
+}
+
+/// Computes all `KnownHashes` once at state initialization.
+pub fn KnownHashes.compute() -> KnownHashes {
+    KnownHashes {
+        megatorch: content.id_hash_full(ID_MEGATORCH)
+        dreadlamp: content.id_hash_full(ID_DREADLAMP)
+        feral_flare_lantern: content.id_hash_full(ID_FERAL_FLARE_LANTERN)
+        invisible_light: content.id_hash_full(ID_INVISIBLE_LIGHT)
+        frozen_pearl: content.id_hash_full(ID_FROZEN_PEARL)
+        sound_lava_extinguish: content.id_hash_full(SOUND_LAVA_EXTINGUISH)
+        registry_entity_type: content.id_hash_full(REGISTRY_ENTITY_TYPE)
+        entity_phantom: content.id_hash_full("minecraft:phantom")
+        entity_zombie: content.id_hash_full("minecraft:zombie")
+        item_bucket: content.id_hash_full("minecraft:bucket")
+        item_water_bucket: content.id_hash_full("minecraft:water_bucket")
+        item_cod_bucket: content.id_hash_full("minecraft:cod_bucket")
+        item_salmon_bucket: content.id_hash_full("minecraft:salmon_bucket")
+        item_tropical_fish_bucket: content.id_hash_full("minecraft:tropical_fish_bucket")
+        item_pufferfish_bucket: content.id_hash_full("minecraft:pufferfish_bucket")
+        item_axolotl_bucket: content.id_hash_full("minecraft:axolotl_bucket")
+        item_tadpole_bucket: content.id_hash_full("minecraft:tadpole_bucket")
+        ch_c2s: marrow.channel_hash(NET_CHANNEL_C2S)
+        ch_s2c: marrow.channel_hash(NET_CHANNEL_S2C)
+    }
+}
+
+/// Returns `true` when `item_hash` is a vanilla bucket that can waterlog or drain a `SimpleWaterloggedBlock`.
+@budget(max_heap_allocs: 0)
+pub fn is_waterlog_bucket(h: KnownHashes, item_hash: u64) -> bool {
+    if item_hash == 0u64 {
+        return false
+    }
+    item_hash == h.item_bucket
+        || item_hash == h.item_water_bucket
+        || item_hash == h.item_cod_bucket
+        || item_hash == h.item_salmon_bucket
+        || item_hash == h.item_tropical_fish_bucket
+        || item_hash == h.item_pufferfish_bucket
+        || item_hash == h.item_axolotl_bucket
+        || item_hash == h.item_tadpole_bucket
+}
+
+/// Returns the tooltip translation key for a Torchmaster item hash (empty when none).
+@budget(max_heap_allocs: 0)
+pub fn tooltip_key_for_item(h: KnownHashes, item_hash: u64) -> str {
+    if item_hash == h.megatorch {
+        return "block.torchmaster.megatorch.tooltip"
+    }
+    if item_hash == h.dreadlamp {
+        return "block.torchmaster.dreadlamp.tooltip"
+    }
+    if item_hash == h.feral_flare_lantern {
+        return "block.torchmaster.feral_flare_lantern.tooltip"
+    }
+    if item_hash == h.frozen_pearl {
+        return "item.torchmaster.frozen_pearl.tooltip"
+    }
+    ""
+}
+
+/// Returns the flame/smoke particle offset `(dx, dy, dz)` inside the block (matching upstream `LightType.FlameOffset`).
+@budget(max_heap_allocs: 0)
+pub fn flame_offset(kind: LightKind) -> (f64, f64, f64) {
+    match kind {
+        .MegaTorch => (0.5f64, 1.0f64, 0.5f64),
+        .DreadLamp => (0.5f64, 0.3f64, 0.5f64),
+    }
+}

@@ -1,0 +1,327 @@
+namespace torchmaster
+
+// Pure unit, property, edge-case, codec-fuzz, and `@budget(max_heap_allocs: 0)`
+// tests for `torchmaster`.
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_spawn_probe(
+    lights: BlockingLightSoa,
+    mf: EntityFilterList,
+    df: EntityFilterList,
+    cfg: TmConfig,
+    eh: u64,
+    cat: MobCategory,
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> bool {
+    evaluate_spawn_event(lights, mf, df, cfg, .Check, .Natural, .Default, eh, cat, dim, x, y, z)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_packet_probe(raw_c2s: [u8], raw_s2c: [u8]) -> bool {
+    decode_c2s(raw_c2s).is_some() && decode_s2c(raw_s2c).is_some()
+}
+
+test "content_pack_builds_cleanly_with_exact_shapes_and_tab" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let res: Result<Vec<u8>, content.ContentError> = content.ContentPackBuilder.finish_checked(move b)
+    assert res.is_ok()
+    let .Ok(raw) = res else { return }
+    assert raw.len() > content.CONTENT_HEADER_AND_DIR_BYTES
+
+    assert content.BlockShapeBox.is_valid(megatorch_shape())
+    assert content.BlockShapeBox.is_valid(dreadlamp_shape())
+    assert content.BlockShapeBox.is_valid(feral_flare_lantern_shape())
+    assert content.BlockShapeBox.is_valid(invisible_light_shape())
+    assert !content.BlockShapeBox.is_full_cube(megatorch_shape())
+    assert !content.BlockShapeBox.is_full_cube(invisible_light_shape())
+    assert invisible_light_shape().max_x == 0u8 && invisible_light_shape().max_y == 0u8 && invisible_light_shape().max_z == 0u8
+}
+
+test "cubic_in_range_exact_boundaries_and_overflow_safety" {
+    // range = 0 covers [tx, tx+1] inclusive on all 3 axes.
+    assert cubic_in_range(10.0f64, 64.0f64, -5.0f64, 10i32, 64i32, -5i32, 0i32)
+    assert cubic_in_range(11.0f64, 65.0f64, -4.0f64, 10i32, 64i32, -5i32, 0i32)
+    assert !cubic_in_range(9.9999f64, 64.0f64, -5.0f64, 10i32, 64i32, -5i32, 0i32)
+    assert !cubic_in_range(11.0001f64, 64.0f64, -5.0f64, 10i32, 64i32, -5i32, 0i32)
+
+    // range = 64 covers [-64, +65] around (0, 0, 0).
+    assert cubic_in_range(-64.0f64, -64.0f64, -64.0f64, 0i32, 0i32, 0i32, 64i32)
+    assert cubic_in_range(65.0f64, 65.0f64, 65.0f64, 0i32, 0i32, 0i32, 64i32)
+    assert !cubic_in_range(65.001f64, 0.0f64, 0.0f64, 0i32, 0i32, 0i32, 64i32)
+    assert !cubic_in_range(0.0f64, -64.001f64, 0.0f64, 0i32, 0i32, 0i32, 64i32)
+    assert !cubic_in_range(0.0f64, 0.0f64, 65.001f64, 0i32, 0i32, 0i32, 64i32)
+
+    // Negative range rejected; i32::MAX never overflows.
+    assert !cubic_in_range(0.0f64, 0.0f64, 0.0f64, 0i32, 0i32, 0i32, -1i32)
+    assert cubic_in_range(29_999_999.0f64, 319.0f64, -29_999_999.0f64, 2_000_000_000i32, 0i32, -2_000_000_000i32, MAX_LIGHT_RADIUS)
+
+    // NaN / infinity rejected.
+    let nan: f64 = 0.0f64 / 0.0f64
+    let inf: f64 = 1.0f64 / 0.0f64
+    assert !cubic_in_range(nan, 0.0f64, 0.0f64, 0i32, 0i32, 0i32, 64i32)
+    assert !cubic_in_range(0.0f64, inf, 0.0f64, 0i32, 0i32, 0i32, 64i32)
+    assert !cubic_in_range(0.0f64, 0.0f64, -inf, 0i32, 0i32, 0i32, 64i32)
+}
+
+test "mob_category_and_spawn_reason_tables_match_26_4_1" {
+    // All 8 MobCategory ordinals.
+    assert mob_category_from_u8(0u8) == .Some(.Monster)
+    assert mob_category_from_u8(7u8) == .Some(.Misc)
+    assert mob_category_from_u8(8u8) == .None
+
+    assert mega_torch_default_blocks_category(.Monster)
+    assert !dread_lamp_default_blocks_category(.Monster)
+
+    let friendly_mobs: [MobCategory; 6] = [
+        .Creature, .Ambient, .Axolotls, .UndergroundWaterCreature, .WaterCreature, .WaterAmbient,
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert !mega_torch_default_blocks_category(friendly_mobs[i])
+        assert dread_lamp_default_blocks_category(friendly_mobs[i])
+        i += 1u64
+    }
+    assert !mega_torch_default_blocks_category(.Misc)
+    assert !dread_lamp_default_blocks_category(.Misc)
+
+    // All 19 EntitySpawnReason ordinals.
+    let r: u8 = 0u8
+    while r < 19u8 {
+        assert spawn_reason_from_u8(r).is_some()
+        r += 1u8
+    }
+    assert spawn_reason_from_u8(19u8).is_none()
+
+    // Intentional spawns never blocked.
+    let intentional: [SpawnReason; 11] = [
+        .Breeding, .Dispenser, .Bucket, .Conversion, .SpawnItemUse,
+        .Triggered, .Command, .Event, .TrialSpawner, .Load, .DimensionTravel,
+    ]
+    let ii: u64 = 0u64
+    while ii < 11u64 {
+        assert is_intentional_spawn(intentional[ii])
+        assert !is_natural_spawn(intentional[ii])
+        ii += 1u64
+    }
+    // Natural spawns blocked by default.
+    assert is_natural_spawn(.Natural) && !is_intentional_spawn(.Natural)
+    assert is_natural_spawn(.ChunkGeneration) && !is_intentional_spawn(.ChunkGeneration)
+    assert is_natural_spawn(.Patrol) && !is_intentional_spawn(.Patrol)
+    // Artificial non-intentional spawns blocked only when blockOnlyNaturalSpawns == false.
+    let artificial: [SpawnReason; 5] = [.Spawner, .Structure, .MobSummoned, .Reinforcement, .Jockey]
+    let ai_i: u64 = 0u64
+    while ai_i < 5u64 {
+        assert !is_intentional_spawn(artificial[ai_i])
+        assert !is_natural_spawn(artificial[ai_i])
+        ai_i += 1u64
+    }
+}
+
+test "filter_pattern_and_overrides_and_zero_alloc_spawn_eval" {
+    assert is_valid_filter_string("+a:b")
+    assert is_valid_filter_string("+minecraft:zombie")
+    assert is_valid_filter_string("-my-mod_1:cool_mob-2")
+    assert !is_valid_filter_string("")
+    assert !is_valid_filter_string("+a:")
+    assert !is_valid_filter_string("+:b")
+    assert !is_valid_filter_string("minecraft:zombie")
+    assert !is_valid_filter_string("*minecraft:zombie")
+    assert !is_valid_filter_string("+Minecraft:zombie")
+    assert !is_valid_filter_string("+minecraft:zombie:extra")
+    assert !is_valid_filter_string("+minecraft:zombie ")
+
+    let parsed: Vec<str> = parse_override_list("[\"+minecraft:pig\", \"-minecraft:creeper\", '+minecraft:ghost']")
+    assert parsed.len() == 3u64
+    assert parsed[0u64] == "+minecraft:pig"
+    assert parsed[1u64] == "-minecraft:creeper"
+    assert parsed[2u64] == "+minecraft:ghost"
+
+    let csv: Vec<str> = parse_override_list(" +minecraft:squid , -minecraft:bat ; bad ")
+    assert csv.len() == 3u64
+    // Unterminated quote stops fail-closed.
+    let bad_q: Vec<str> = parse_override_list("[\"+minecraft:pig\", \"-minecraft:creeper")
+    assert bad_q.len() == 1u64
+
+    let reg_raw: Vec<u8> = std.bytes.of_str("minecraft:zombie\nminecraft:creeper\nminecraft:pig\nminecraft:bat\nminecraft:squid\nminecraft:phantom\nminecraft:pillager\nminecraft:armor_stand\n")
+    let (names, known_h): (Vec<str>, Vec<u64>) = parse_registry_id_lines(reg_raw.view_of(), 64u64)
+    assert names.len() == 8u64
+    let cats: [MobCategory; 8] = [.Monster, .Monster, .Creature, .Ambient, .WaterCreature, .Monster, .Monster, .Misc]
+
+    let mf: EntityFilterList = EntityFilterList.new("torchmaster:entity_filter/mega_torch")
+    let df: EntityFilterList = EntityFilterList.new("torchmaster:entity_filter/dread_lamp")
+    populate_filter_from_categories(mut mf, names.view_of(), cats, true)
+    populate_filter_from_categories(mut df, names.view_of(), cats, false)
+
+    let ov: [str; 4] = ["+minecraft:pig", "-minecraft:creeper", "+minecraft:does_not_exist", "invalid"]
+    let st: OverrideStats = mf.apply_overrides(ov, known_h.view_of(), true)
+    assert st.added == 1u32 && st.removed == 1u32 && st.unknown_entity == 1u32 && st.invalid == 1u32
+
+    let lights: BlockingLightSoa = BlockingLightSoa.new()
+    assert lights.register(0i32, 0i32, 64i32, 0i32, .MegaTorch)
+    assert !lights.register(0i32, 0i32, 64i32, 0i32, .MegaTorch) // idempotent
+    assert lights.register(0i32, 200i32, 64i32, 0i32, .DreadLamp)
+    assert lights.register(-1i32, 0i32, 64i32, 0i32, .DreadLamp)
+    assert lights.total == 3u64
+
+    let cfg: TmConfig = TmConfig.defaults()
+    let h_zombie: u64 = content.id_hash_full("minecraft:zombie")
+    let h_creeper: u64 = content.id_hash_full("minecraft:creeper")
+    let h_pig: u64 = content.id_hash_full("minecraft:pig")
+    let h_bat: u64 = content.id_hash_full("minecraft:bat")
+    let h_phantom: u64 = content.id_hash_full("minecraft:phantom")
+    let h_pillager: u64 = content.id_hash_full("minecraft:pillager")
+    let h_stand: u64 = content.id_hash_full("minecraft:armor_stand")
+
+    // Zero-alloc hot-path checks.
+    assert zero_alloc_spawn_probe(lights, mf, df, cfg, h_zombie, .Monster, 0i32, 10.0f64, 64.0f64, 10.0f64)
+    assert !zero_alloc_spawn_probe(lights, mf, df, cfg, h_zombie, .Monster, 0i32, 66.0f64, 64.0f64, 0.0f64)
+    assert !zero_alloc_spawn_probe(lights, mf, df, cfg, h_zombie, .Monster, -1i32, 0.0f64, 64.0f64, 0.0f64)
+    assert !zero_alloc_spawn_probe(lights, mf, df, cfg, h_creeper, .Monster, 0i32, 1.0f64, 64.0f64, 1.0f64) // removed by -
+    assert zero_alloc_spawn_probe(lights, mf, df, cfg, h_pig, .Creature, 0i32, 1.0f64, 64.0f64, 1.0f64) // added by +
+    assert !zero_alloc_spawn_probe(lights, mf, df, cfg, h_bat, .Ambient, 0i32, 1.0f64, 64.0f64, 1.0f64)
+    assert zero_alloc_spawn_probe(lights, mf, df, cfg, h_bat, .Ambient, 0i32, 210.0f64, 64.0f64, 0.0f64) // Dread Lamp
+    assert !zero_alloc_spawn_probe(lights, mf, df, cfg, h_stand, .Misc, 0i32, 200.0f64, 64.0f64, 0.0f64)
+
+    // Spawn eggs, commands, trial spawners never blocked; spawners gated by blockOnlyNaturalSpawns.
+    assert !evaluate_spawn_event(lights, mf, df, cfg, .Check, .SpawnItemUse, .Default, h_zombie, .Monster, 0i32, 0.0f64, 64.0f64, 0.0f64)
+    assert !evaluate_spawn_event(lights, mf, df, cfg, .Check, .TrialSpawner, .Default, h_zombie, .Monster, 0i32, 0.0f64, 64.0f64, 0.0f64)
+    assert !evaluate_spawn_event(lights, mf, df, cfg, .Check, .Spawner, .Default, h_zombie, .Monster, 0i32, 0.0f64, 64.0f64, 0.0f64)
+    cfg.block_only_natural_spawns = false
+    assert evaluate_spawn_event(lights, mf, df, cfg, .Check, .Spawner, .Default, h_zombie, .Monster, 0i32, 0.0f64, 64.0f64, 0.0f64)
+    assert evaluate_spawn_event(lights, mf, df, cfg, .Check, .Reinforcement, .Default, h_zombie, .Monster, 0i32, 0.0f64, 64.0f64, 0.0f64)
+    assert !evaluate_spawn_event(lights, mf, df, cfg, .Check, .SpawnItemUse, .Default, h_zombie, .Monster, 0i32, 0.0f64, 64.0f64, 0.0f64)
+
+    // aggressiveSpawnChecks respects/overrides prior Allow.
+    assert !evaluate_spawn_event(lights, mf, df, cfg, .Check, .Natural, .Allow, h_zombie, .Monster, 0i32, 0.0f64, 64.0f64, 0.0f64)
+    cfg.aggressive_spawn_checks = true
+    assert evaluate_spawn_event(lights, mf, df, cfg, .Check, .Natural, .Allow, h_zombie, .Monster, 0i32, 0.0f64, 64.0f64, 0.0f64)
+
+    // Phantom, Patrol, and VillageSiege (only Mega Torch blocks siege, not Dread Lamp).
+    assert evaluate_spawn_event(lights, mf, df, cfg, .Phantom, .Natural, .Default, h_phantom, .Monster, 0i32, 5.0f64, 64.0f64, 5.0f64)
+    assert evaluate_spawn_event(lights, mf, df, cfg, .Patrol, .Patrol, .Default, h_pillager, .Monster, 0i32, 5.0f64, 64.0f64, 5.0f64)
+    assert evaluate_spawn_event(lights, mf, df, cfg, .VillageSiege, .Event, .Default, h_zombie, .Monster, 0i32, 5.0f64, 64.0f64, 5.0f64)
+    assert !evaluate_spawn_event(lights, mf, df, cfg, .VillageSiege, .Event, .Default, h_zombie, .Monster, 0i32, 200.0f64, 64.0f64, 0.0f64)
+    cfg.block_village_sieges = false
+    assert !evaluate_spawn_event(lights, mf, df, cfg, .VillageSiege, .Event, .Default, h_zombie, .Monster, 0i32, 5.0f64, 64.0f64, 5.0f64)
+}
+
+test "save_codec_roundtrip_and_corruption_rejection" {
+    let lights: BlockingLightSoa = BlockingLightSoa.new()
+    assert lights.register(0i32, 12i32, -60i32, 34i32, .MegaTorch)
+    assert lights.register(-1i32, -500i32, 70i32, 999i32, .DreadLamp)
+    assert lights.register(1i32, 0i32, 100i32, 0i32, .MegaTorch)
+
+    let lanterns: LanternStore = LanternStore.new()
+    assert lanterns.register(0i32, 10i32, 64i32, 10i32)
+    lanterns.items[0u64].ticks = 3i32
+    lanterns.items[0u64].placement_cooldown = 42i32
+    lanterns.items[0u64].use_line_of_sight = true
+    lanterns.items[0u64].child_lights.push(BlockPos3 { x: 14i32, y: 65i32, z: 12i32 })
+    lanterns.items[0u64].child_lights.push(BlockPos3 { x: -200i32, y: -64i32, z: 250i32 }) // > 127 offset safe
+
+    let raw: Vec<u8> = encode_world_save(lights, lanterns)
+    let .Ok(dec) = decode_world_save(raw.view_of()) else {
+        assert false
+        return
+    }
+    assert dec.lights.total == 3u64
+    assert dec.lights.get_kind(0i32, 12i32, -60i32, 34i32) == .Some(.MegaTorch)
+    assert dec.lights.get_kind(-1i32, -500i32, 70i32, 999i32) == .Some(.DreadLamp)
+    assert dec.lanterns.items.len() == 1u64
+    assert dec.lanterns.items[0u64].use_line_of_sight
+    assert dec.lanterns.items[0u64].ticks == 3i32
+    assert dec.lanterns.items[0u64].placement_cooldown == 42i32
+    assert dec.lanterns.items[0u64].child_lights.len() == 2u64
+    assert dec.lanterns.items[0u64].child_lights[1u64] == BlockPos3 { x: -200i32, y: -64i32, z: 250i32 }
+
+    // Every single-byte flip fails checksum.
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let mut_copy: Vec<u8> = raw.slice(0u64, raw.len())
+        mut_copy[i] = mut_copy[i] ^ 0x01u8
+        assert decode_world_save(mut_copy.view_of()) is .Err(.BadChecksum)
+        i += 1u64
+    }
+
+    // Every prefix truncation fails closed.
+    let p: u64 = 0u64
+    while p < raw.len() {
+        assert decode_world_save(raw[0u64..p]).is_err()
+        p += 1u64
+    }
+
+    // Re-checksummed bad magic, bad version, bad kind, trailing byte all rejected.
+    let bad_ver: Vec<u8> = raw.slice(0u64, raw.len())
+    bad_ver[4u64] = 2u8
+    let blen: u64 = bad_ver.len() - 8u64
+    let d1: u64 = std.hash.xxh64(bad_ver[0u64..blen], 0u64)
+    wire.put_u64_le(mut bad_ver, blen, d1)
+    assert decode_world_save(bad_ver.view_of()) is .Err(.BadVersion)
+
+    let bad_kind: Vec<u8> = raw.slice(0u64, raw.len())
+    bad_kind[SAVE_HEADER_BYTES + 16u64] = 9u8
+    let d2: u64 = std.hash.xxh64(bad_kind[0u64..blen], 0u64)
+    wire.put_u64_le(mut bad_kind, blen, d2)
+    assert decode_world_save(bad_kind.view_of()) is .Err(.BadRecord)
+
+    let trailing: Vec<u8> = raw.slice(0u64, blen)
+    trailing.push(0u8)
+    let dt: u64 = std.hash.xxh64(trailing.view_of(), 0u64)
+    let k: u64 = 0u64
+    while k < 8u64 { trailing.push(0u8); k += 1u64 }
+    wire.put_u64_le(mut trailing, blen + 1u64, dt)
+    assert decode_world_save(trailing.view_of()) is .Err(.TrailingBytes)
+}
+
+test "net_codecs_strict_lengths_and_zero_alloc_decode" {
+    let c1: Vec<u8> = encode_c2s(.ToggleLanternLos { dim: -1i32, x: 10i32, y: -64i32, z: 99i32 })
+    let s1: Vec<u8> = encode_s2c(.OpenVolumeScreen { dim: 0i32, x: 1i32, y: 2i32, z: 3i32, kind: .DreadLamp, range: 64i32 })
+    assert zero_alloc_packet_probe(c1.view_of(), s1.view_of())
+    assert decode_c2s(c1.view_of()) == .Some(.ToggleLanternLos { dim: -1i32, x: 10i32, y: -64i32, z: 99i32 })
+    assert decode_c2s(c1[0u64..17u64]).is_none()
+    let c1_extra: Vec<u8> = c1.slice(0u64, c1.len())
+    c1_extra.push(0u8)
+    assert decode_c2s(c1_extra.view_of()).is_none()
+    let c2: Vec<u8> = encode_c2s(.CloseScreen)
+    assert decode_c2s(c2.view_of()) == .Some(.CloseScreen)
+
+    let s2: Vec<u8> = encode_s2c(.OpenLanternScreen { dim: 0i32, x: 4i32, y: 5i32, z: 6i32, use_los: true })
+    assert decode_s2c(s2.view_of()) == .Some(.OpenLanternScreen { dim: 0i32, x: 4i32, y: 5i32, z: 6i32, use_los: true })
+    let s2_bad: Vec<u8> = s2.slice(0u64, s2.len())
+    s2_bad[18u64] = 2u8
+    assert decode_s2c(s2_bad.view_of()).is_none()
+
+    let s3: Vec<u8> = encode_s2c(.SyncConfig { mega_radius: 32i32, dread_radius: 48i32, beginner_tooltips: false })
+    assert decode_s2c(s3.view_of()) == .Some(.SyncConfig { mega_radius: 32i32, dread_radius: 48i32, beginner_tooltips: false })
+    let s4: Vec<u8> = encode_s2c(.RemoveOverlay { dim: 1i32, x: -2i32, y: 60i32, z: 8i32 })
+    assert decode_s2c(s4.view_of()) == .Some(.RemoveOverlay { dim: 1i32, x: -2i32, y: 60i32, z: 8i32 })
+}
+
+test "command_parser_and_perm_levels_and_helpers" {
+    assert parse_tm_command("/give @p stone") == .NotOurs
+    assert parse_tm_command("torchmaster2 torchdump") == .NotOurs
+    assert parse_tm_command("") == .NotOurs
+    assert parse_tm_command("/torchmaster") == .Root
+    assert parse_tm_command("torchmaster torchdump") == .TorchDump
+    assert parse_tm_command("  /torchmaster   entitydump  ") == .EntityDump
+    assert parse_tm_command("/torchmaster try_setup_siege") == .TrySetupSiege
+    assert parse_tm_command("/torchmaster torchdump extra") == .InvalidUsage
+    assert parse_tm_command("/torchmaster bogus") == .InvalidUsage
+
+    assert !command_perm_allowed(.TorchDump, 0u8)
+    assert !command_perm_allowed(.TorchDump, 1u8)
+    assert command_perm_allowed(.TorchDump, 2u8)
+    assert command_perm_allowed(.TorchDump, 3u8)
+    assert command_perm_allowed(.TorchDump, 4u8)
+    assert !command_perm_allowed(.TorchDump, 5u8) // fail closed above 4
+
+    assert strip_legacy_codes("Effective Range: §a%s§r Blocks") == "Effective Range: %s Blocks"
+    assert volume_color_rgba(0u8) == 0xE539_35FFu32
+    assert volume_color_rgba(11u8) == 0x9C27_B0FFu32
+    assert volume_color_rgba(12u8) == volume_color_rgba(0u8)
+    assert build_forcefield_rgba8().len() == 1024u64
+}

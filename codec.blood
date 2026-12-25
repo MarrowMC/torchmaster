@@ -1,0 +1,453 @@
+namespace torchmaster
+
+// Fail-closed, bounded, versioned binary codecs for:
+// 1. World save blob (`TMS1` v1) protected by a trailing `xxh64` checksum.
+// 2. `NetC2s` and `NetS2c` wire packets (exact byte lengths, strict tag checks, zero traps).
+
+/// Little-endian magic word `"TMS1"` for the world save blob.
+pub const SAVE_MAGIC: u32 = 0x3153_4D54u32
+/// Current world save blob format version.
+pub const SAVE_VERSION: u16 = 1u16
+/// Fixed header size (`magic:u32, version:u16, flags:u16, light_count:u32, lantern_count:u32`).
+pub const SAVE_HEADER_BYTES: u64 = 16u64
+/// Trailing `xxh64` checksum size in bytes.
+pub const SAVE_DIGEST_BYTES: u64 = 8u64
+/// Byte size of one serialized blocking light (`dim:i32, x:i32, y:i32, z:i32, kind:u8`).
+pub const SAVE_LIGHT_BYTES: u64 = 17u64
+/// Fixed header size of one serialized Feral Flare Lantern
+/// (`dim:i32, x:i32, y:i32, z:i32, ticks:i32, cooldown:i32, flags:u8, child_count:u32`).
+pub const SAVE_LANTERN_HDR_BYTES: u64 = 29u64
+/// Byte size of one serialized child light (`x:i32, y:i32, z:i32`).
+pub const SAVE_CHILD_BYTES: u64 = 12u64
+/// Maximum accepted world save blob size (`8 MiB`).
+pub const SAVE_MAX_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+
+/// Wire protocol version placed in byte 0 of every `torchmaster` packet.
+pub const NET_PROTO_VERSION: u8 = 1u8
+/// Maximum accepted `NetC2s` packet length in bytes.
+pub const NET_C2S_MAX_BYTES: u64 = 32u64
+/// Maximum accepted `NetS2c` packet length in bytes.
+pub const NET_S2C_MAX_BYTES: u64 = 64u64
+
+/// `NetC2s` opcode: toggle line of sight on a Feral Flare Lantern.
+pub const C2S_TOGGLE_LANTERN_LOS: u8 = 1u8
+/// `NetC2s` opcode: notify server that the player closed their open Torchmaster screen.
+pub const C2S_CLOSE_SCREEN: u8 = 2u8
+
+/// `NetS2c` opcode: open `EntityBlockingLightSettingsScreen` on the client.
+pub const S2C_OPEN_VOLUME_SCREEN: u8 = 1u8
+/// `NetS2c` opcode: open `FeralFlareLanternScreen` on the client.
+pub const S2C_OPEN_LANTERN_SCREEN: u8 = 2u8
+/// `NetS2c` opcode: sync updated `use_line_of_sight` state for an open lantern.
+pub const S2C_SYNC_LANTERN_LOS: u8 = 3u8
+/// `NetS2c` opcode: close the client's open Torchmaster screen.
+pub const S2C_CLOSE_SCREEN: u8 = 4u8
+/// `NetS2c` opcode: sync server-authoritative display config (`mega_radius`, `dread_radius`, `beginner_tooltips`).
+pub const S2C_SYNC_CONFIG: u8 = 5u8
+/// `NetS2c` opcode: remove a client-side 3D volume overlay after its torch/lamp is broken.
+pub const S2C_REMOVE_OVERLAY: u8 = 6u8
+
+/// Reason a `TMS1` save blob was rejected.
+@derive(Copy, Eq)
+pub enum SaveDecodeError {
+    /// Blob shorter than header + digest or truncated mid-record.
+    Truncated
+    /// Blob exceeds `SAVE_MAX_BYTES`.
+    TooLarge
+    /// Trailing `xxh64` digest mismatch.
+    BadChecksum
+    /// Header magic is not `TMS1`.
+    BadMagic
+    /// Unsupported format version or non-zero reserved header flags.
+    BadVersion
+    /// Record count exceeds safety limit or remaining bytes.
+    BadCount
+    /// Invalid `LightKind`, invalid lantern flags, or duplicate coordinate.
+    BadRecord
+    /// Unexpected trailing bytes before the checksum.
+    TrailingBytes
+}
+
+/// Decoded world save payload.
+pub struct DecodedWorld {
+    /// Restored blocking-light SoA.
+    pub lights: BlockingLightSoa
+    /// Restored Feral Flare Lantern store.
+    pub lanterns: LanternStore
+}
+
+priv fn push_i32_le(mut b: std.bytes.Bytes, v: i32) {
+    let tmp: [u8; 4] = [0u8; 4]
+    wire.put_i32_le(mut tmp, 0u64, v)
+    b.push_bytes(tmp)
+}
+
+priv fn get_u16_le(raw: [u8], off: u64) -> u16 {
+    raw[off].to_u16() | (raw[off + 1u64].to_u16() << 8u16)
+}
+
+/// Encodes `lights` and `lanterns` into a checksummed `TMS1` v1 save blob.
+pub fn encode_world_save(lights: BlockingLightSoa, lanterns: LanternStore) -> Vec<u8> {
+    let total_children: u64 = lanterns.total_child_lights()
+    let est: u64 = SAVE_HEADER_BYTES
+        + lights.total * SAVE_LIGHT_BYTES
+        + lanterns.items.len() * SAVE_LANTERN_HDR_BYTES
+        + total_children * SAVE_CHILD_BYTES
+        + SAVE_DIGEST_BYTES
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+    b.push_u32_le(SAVE_MAGIC)
+    b.push_u16_le(SAVE_VERSION)
+    b.push_u16_le(0u16) // reserved flags
+    b.push_u32_le(lights.total.to_u32())
+    b.push_u32_le(lanterns.items.len().to_u32())
+
+    let di: u64 = 0u64
+    while di < lights.dims.len() {
+        let dim: i32 = lights.dims[di].dim
+        let n: u64 = lights.dims[di].xs.len()
+        let i: u64 = 0u64
+        while i < n {
+            push_i32_le(mut b, dim)
+            push_i32_le(mut b, lights.dims[di].xs[i])
+            push_i32_le(mut b, lights.dims[di].ys[i])
+            push_i32_le(mut b, lights.dims[di].zs[i])
+            b.push_byte(lights.dims[di].kinds[i])
+            i += 1u64
+        }
+        di += 1u64
+    }
+
+    let li: u64 = 0u64
+    while li < lanterns.items.len() {
+        push_i32_le(mut b, lanterns.items[li].dim)
+        push_i32_le(mut b, lanterns.items[li].x)
+        push_i32_le(mut b, lanterns.items[li].y)
+        push_i32_le(mut b, lanterns.items[li].z)
+        let t: i32 = if lanterns.items[li].ticks < 0i32 { 0i32 } else { lanterns.items[li].ticks }
+        let cd: i32 = if lanterns.items[li].placement_cooldown < 0i32 { 0i32 } else { lanterns.items[li].placement_cooldown }
+        push_i32_le(mut b, t)
+        push_i32_le(mut b, cd)
+        let fl: u8 = if lanterns.items[li].use_line_of_sight { 1u8 } else { 0u8 }
+        b.push_byte(fl)
+        let cn: u64 = lanterns.items[li].child_lights.len()
+        b.push_u32_le(cn.to_u32())
+        let ci: u64 = 0u64
+        while ci < cn {
+            let p: BlockPos3 = lanterns.items[li].child_lights[ci]
+            push_i32_le(mut b, p.x)
+            push_i32_le(mut b, p.y)
+            push_i32_le(mut b, p.z)
+            ci += 1u64
+        }
+        li += 1u64
+    }
+
+    let digest: u64 = std.hash.xxh64(b.view_of(), 0u64)
+    b.push_u64_le(digest)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes and strictly validates a `TMS1` v1 save blob (fail-closed, zero traps).
+pub fn decode_world_save(raw: [u8]) -> Result<DecodedWorld, SaveDecodeError> {
+    if raw.len() > SAVE_MAX_BYTES {
+        return .Err(.TooLarge)
+    }
+    if raw.len() < SAVE_HEADER_BYTES + SAVE_DIGEST_BYTES {
+        return .Err(.Truncated)
+    }
+    let body_len: u64 = raw.len() - SAVE_DIGEST_BYTES
+    let want_digest: u64 = wire.get_u64_le(raw, body_len)
+    let body: [u8] = raw[0u64..body_len]
+    if std.hash.xxh64(body, 0u64) != want_digest {
+        return .Err(.BadChecksum)
+    }
+    let magic: u32 = wire.get_u32_le(body, 0u64)
+    if magic != SAVE_MAGIC {
+        return .Err(.BadMagic)
+    }
+    let ver: u16 = get_u16_le(body, 4u64)
+    let flags: u16 = get_u16_le(body, 6u64)
+    if ver != SAVE_VERSION || flags != 0u16 {
+        return .Err(.BadVersion)
+    }
+    let light_count: u64 = wire.get_u32_le(body, 8u64).to_u64()
+    let lantern_count: u64 = wire.get_u32_le(body, 12u64).to_u64()
+    if light_count > MAX_BLOCKING_LIGHTS || lantern_count > MAX_LANTERNS {
+        return .Err(.BadCount)
+    }
+
+    let off: u64 = SAVE_HEADER_BYTES
+    if light_count > (body_len - off) / SAVE_LIGHT_BYTES {
+        return .Err(.Truncated)
+    }
+
+    let lights: BlockingLightSoa = BlockingLightSoa.new()
+    let i: u64 = 0u64
+    while i < light_count {
+        let dim: i32 = wire.get_i32_le(body, off)
+        let x: i32 = wire.get_i32_le(body, off + 4u64)
+        let y: i32 = wire.get_i32_le(body, off + 8u64)
+        let z: i32 = wire.get_i32_le(body, off + 12u64)
+        let kb: u8 = body[off + 16u64]
+        let .Some(kind) = light_kind_from_u8(kb) else {
+            return .Err(.BadRecord)
+        }
+        if lights.get_kind(dim, x, y, z).is_some() {
+            return .Err(.BadRecord)
+        }
+        if !lights.register(dim, x, y, z, kind) {
+            return .Err(.BadCount)
+        }
+        off += SAVE_LIGHT_BYTES
+        i += 1u64
+    }
+
+    let lanterns: LanternStore = LanternStore.new()
+    let total_children: u64 = 0u64
+    let li: u64 = 0u64
+    while li < lantern_count {
+        if body_len - off < SAVE_LANTERN_HDR_BYTES {
+            return .Err(.Truncated)
+        }
+        let dim: i32 = wire.get_i32_le(body, off)
+        let x: i32 = wire.get_i32_le(body, off + 4u64)
+        let y: i32 = wire.get_i32_le(body, off + 8u64)
+        let z: i32 = wire.get_i32_le(body, off + 12u64)
+        let ticks: i32 = wire.get_i32_le(body, off + 16u64)
+        let cd: i32 = wire.get_i32_le(body, off + 20u64)
+        let fl: u8 = body[off + 24u64]
+        let cn: u64 = wire.get_u32_le(body, off + 25u64).to_u64()
+        off += SAVE_LANTERN_HDR_BYTES
+
+        if (fl & 0xFEu8) != 0u8 || ticks < 0i32 || cd < 0i32 {
+            return .Err(.BadRecord)
+        }
+        if cn > MAX_FERAL_FLARE_HARDCAP.to_u64() || cn > MAX_TOTAL_CHILD_LIGHTS - total_children {
+            return .Err(.BadCount)
+        }
+        if cn > (body_len - off) / SAVE_CHILD_BYTES {
+            return .Err(.Truncated)
+        }
+        if lanterns.find(dim, x, y, z).is_some() {
+            return .Err(.BadRecord)
+        }
+        let l: FeralLantern = FeralLantern {
+            dim
+            x
+            y
+            z
+            ticks
+            placement_cooldown: if cd > LANTERN_LOS_COOLDOWN_TICKS { LANTERN_LOS_COOLDOWN_TICKS } else { cd }
+            use_line_of_sight: (fl & 1u8) != 0u8
+            check_index: 0u32
+            child_lights: Vec.with_capacity<BlockPos3>(cn)
+        }
+        let ci: u64 = 0u64
+        while ci < cn {
+            let cx: i32 = wire.get_i32_le(body, off)
+            let cy: i32 = wire.get_i32_le(body, off + 4u64)
+            let cz: i32 = wire.get_i32_le(body, off + 8u64)
+            off += SAVE_CHILD_BYTES
+            let p: BlockPos3 = BlockPos3 { x: cx, y: cy, z: cz }
+            if !l.has_child(p) {
+                l.child_lights.push(p)
+            }
+            ci += 1u64
+        }
+        total_children += l.child_lights.len()
+        lanterns.items.push(move l)
+        li += 1u64
+    }
+
+    if off != body_len {
+        return .Err(.TrailingBytes)
+    }
+    .Ok(DecodedWorld { lights: move lights, lanterns: move lanterns })
+}
+
+/// Client-to-server packet variants (always validated server-side against open session, reach, and world state).
+@derive(Copy, Eq)
+pub enum C2sPacket {
+    /// Toggle line of sight on the Feral Flare Lantern at `(dim, x, y, z)`.
+    ToggleLanternLos { pub dim: i32, pub x: i32, pub y: i32, pub z: i32 }
+    /// Close the sender's active Torchmaster screen session.
+    CloseScreen
+}
+
+/// Encodes a `C2sPacket` into a compact fixed-size byte buffer.
+pub fn encode_c2s(pkt: C2sPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(18u64)
+    b.push_byte(NET_PROTO_VERSION)
+    match pkt {
+        .ToggleLanternLos { dim, x, y, z } => {
+            b.push_byte(C2S_TOGGLE_LANTERN_LOS)
+            push_i32_le(mut b, dim)
+            push_i32_le(mut b, x)
+            push_i32_le(mut b, y)
+            push_i32_le(mut b, z)
+        },
+        .CloseScreen => {
+            b.push_byte(C2S_CLOSE_SCREEN)
+        },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes a `C2sPacket`, rejecting wrong version, unknown opcode, or any non-exact byte length.
+@budget(max_heap_allocs: 0)
+pub fn decode_c2s(raw: [u8]) -> Option<C2sPacket> {
+    if raw.len() < 2u64 || raw.len() > NET_C2S_MAX_BYTES {
+        return .None
+    }
+    if raw[0u64] != NET_PROTO_VERSION {
+        return .None
+    }
+    let op: u8 = raw[1u64]
+    if op == C2S_TOGGLE_LANTERN_LOS {
+        if raw.len() != 18u64 {
+            return .None
+        }
+        return .Some(.ToggleLanternLos {
+            dim: wire.get_i32_le(raw, 2u64),
+            x: wire.get_i32_le(raw, 6u64),
+            y: wire.get_i32_le(raw, 10u64),
+            z: wire.get_i32_le(raw, 14u64),
+        })
+    }
+    if op == C2S_CLOSE_SCREEN {
+        if raw.len() != 2u64 {
+            return .None
+        }
+        return .Some(.CloseScreen)
+    }
+    .None
+}
+
+/// Server-to-client packet variants.
+@derive(Copy, Eq)
+pub enum S2cPacket {
+    /// Open `EntityBlockingLightSettingsScreen` for a Mega Torch or Dread Lamp.
+    OpenVolumeScreen { pub dim: i32, pub x: i32, pub y: i32, pub z: i32, pub kind: LightKind, pub range: i32 }
+    /// Open `FeralFlareLanternScreen` for a Feral Flare Lantern.
+    OpenLanternScreen { pub dim: i32, pub x: i32, pub y: i32, pub z: i32, pub use_los: bool }
+    /// Sync updated `use_line_of_sight` flag for a Feral Flare Lantern.
+    SyncLanternLos { pub dim: i32, pub x: i32, pub y: i32, pub z: i32, pub use_los: bool }
+    /// Close the client's open Torchmaster screen.
+    CloseScreen
+    /// Sync server-authoritative display config values.
+    SyncConfig { pub mega_radius: i32, pub dread_radius: i32, pub beginner_tooltips: bool }
+    /// Remove a client-side 3D volume overlay at `(dim, x, y, z)`.
+    RemoveOverlay { pub dim: i32, pub x: i32, pub y: i32, pub z: i32 }
+}
+
+/// Encodes an `S2cPacket` into a compact fixed-size byte buffer.
+pub fn encode_s2c(pkt: S2cPacket) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    b.push_byte(NET_PROTO_VERSION)
+    match pkt {
+        .OpenVolumeScreen { dim, x, y, z, kind, range } => {
+            b.push_byte(S2C_OPEN_VOLUME_SCREEN)
+            push_i32_le(mut b, dim)
+            push_i32_le(mut b, x)
+            push_i32_le(mut b, y)
+            push_i32_le(mut b, z)
+            b.push_byte(light_kind_to_u8(kind))
+            push_i32_le(mut b, if range < 0i32 { 0i32 } else { range })
+        },
+        .OpenLanternScreen { dim, x, y, z, use_los } => {
+            b.push_byte(S2C_OPEN_LANTERN_SCREEN)
+            push_i32_le(mut b, dim)
+            push_i32_le(mut b, x)
+            push_i32_le(mut b, y)
+            push_i32_le(mut b, z)
+            b.push_byte(if use_los { 1u8 } else { 0u8 })
+        },
+        .SyncLanternLos { dim, x, y, z, use_los } => {
+            b.push_byte(S2C_SYNC_LANTERN_LOS)
+            push_i32_le(mut b, dim)
+            push_i32_le(mut b, x)
+            push_i32_le(mut b, y)
+            push_i32_le(mut b, z)
+            b.push_byte(if use_los { 1u8 } else { 0u8 })
+        },
+        .CloseScreen => {
+            b.push_byte(S2C_CLOSE_SCREEN)
+        },
+        .SyncConfig { mega_radius, dread_radius, beginner_tooltips } => {
+            b.push_byte(S2C_SYNC_CONFIG)
+            push_i32_le(mut b, if mega_radius < 0i32 { 0i32 } else { mega_radius })
+            push_i32_le(mut b, if dread_radius < 0i32 { 0i32 } else { dread_radius })
+            b.push_byte(if beginner_tooltips { 1u8 } else { 0u8 })
+        },
+        .RemoveOverlay { dim, x, y, z } => {
+            b.push_byte(S2C_REMOVE_OVERLAY)
+            push_i32_le(mut b, dim)
+            push_i32_le(mut b, x)
+            push_i32_le(mut b, y)
+            push_i32_le(mut b, z)
+        },
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Decodes an `S2cPacket`, rejecting wrong version, unknown opcode, invalid booleans/enums, or non-exact length.
+@budget(max_heap_allocs: 0)
+pub fn decode_s2c(raw: [u8]) -> Option<S2cPacket> {
+    if raw.len() < 2u64 || raw.len() > NET_S2C_MAX_BYTES {
+        return .None
+    }
+    if raw[0u64] != NET_PROTO_VERSION {
+        return .None
+    }
+    let op: u8 = raw[1u64]
+    if op == S2C_OPEN_VOLUME_SCREEN {
+        if raw.len() != 23u64 { return .None }
+        let .Some(kind) = light_kind_from_u8(raw[18u64]) else { return .None }
+        let range: i32 = wire.get_i32_le(raw, 19u64)
+        if range < 0i32 { return .None }
+        return .Some(.OpenVolumeScreen {
+            dim: wire.get_i32_le(raw, 2u64),
+            x: wire.get_i32_le(raw, 6u64),
+            y: wire.get_i32_le(raw, 10u64),
+            z: wire.get_i32_le(raw, 14u64),
+            kind,
+            range,
+        })
+    }
+    if op == S2C_OPEN_LANTERN_SCREEN || op == S2C_SYNC_LANTERN_LOS {
+        if raw.len() != 19u64 { return .None }
+        let fb: u8 = raw[18u64]
+        if fb > 1u8 { return .None }
+        let dim: i32 = wire.get_i32_le(raw, 2u64)
+        let x: i32 = wire.get_i32_le(raw, 6u64)
+        let y: i32 = wire.get_i32_le(raw, 10u64)
+        let z: i32 = wire.get_i32_le(raw, 14u64)
+        let use_los: bool = fb == 1u8
+        if op == S2C_OPEN_LANTERN_SCREEN {
+            return .Some(.OpenLanternScreen { dim, x, y, z, use_los })
+        }
+        return .Some(.SyncLanternLos { dim, x, y, z, use_los })
+    }
+    if op == S2C_CLOSE_SCREEN {
+        if raw.len() != 2u64 { return .None }
+        return .Some(.CloseScreen)
+    }
+    if op == S2C_SYNC_CONFIG {
+        if raw.len() != 11u64 { return .None }
+        let mr: i32 = wire.get_i32_le(raw, 2u64)
+        let dr: i32 = wire.get_i32_le(raw, 6u64)
+        let bt: u8 = raw[10u64]
+        if mr < 0i32 || dr < 0i32 || bt > 1u8 { return .None }
+        return .Some(.SyncConfig { mega_radius: mr, dread_radius: dr, beginner_tooltips: bt == 1u8 })
+    }
+    if op == S2C_REMOVE_OVERLAY {
+        if raw.len() != 18u64 { return .None }
+        return .Some(.RemoveOverlay {
+            dim: wire.get_i32_le(raw, 2u64),
+            x: wire.get_i32_le(raw, 6u64),
+            y: wire.get_i32_le(raw, 10u64),
+            z: wire.get_i32_le(raw, 14u64),
+        })
+    }
+    .None
+}

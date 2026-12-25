@@ -1,0 +1,368 @@
+namespace torchmaster
+
+// Client-side 3D range-volume overlay matching upstream `VolumeRendererOverlay.java`.
+//
+// Uses only public SDK `marrow.Gpu` and `batch3d` helpers (never `packages/engine/gpu`):
+// - Clean-room 16x16 repeating diagonal-stripe forcefield RGBA8 texture (uploaded once,
+//   reused every frame, destroyed in `on_shutdown`).
+// - Translucent scrolling forcefield cube (`GPU_MAT_VFX_ALPHA`, 3000 ms UV slide,
+//   double-sided, depth-tested, depth-write off) + 12-edge wireframe (`Gpu.line_draw`).
+// - 1x1x1 torch location marker cube (`GPU_MAT_VFX_ADDITIVE` on `snap-83aa8ee9`;
+//   see-through-blocks `GPU_MAT_VFX_XRAY` awaits `TM-GAP-04`) + 12-edge wireframe.
+// - Per-dimension filtering (no ghost renders in other dimensions) and automatic
+//   pruning when a loaded torch/lamp block has been removed.
+
+/// Default culling half-distance in blocks (16 chunks * 16 blocks).
+pub const OVERLAY_CULL_DIST_BLOCKS: f64 = 256.0f64
+/// Outward inflation in blocks to avoid Z-fighting on coplanar block faces.
+pub const OVERLAY_Z_BIAS: f64 = 0.004f64
+/// Wireframe line width in physical screen pixels (`BEAM_PIXEL_WIDTH`).
+pub const OVERLAY_LINE_WIDTH_PX: f32 = 2.0f32
+/// Alpha byte (`0..=255`) applied to the outer volume forcefield quads.
+pub const OVERLAY_VOLUME_ALPHA: u8 = 0x58u8
+/// Alpha byte (`0..=255`) applied to the 1x1x1 torch-location marker quads.
+pub const OVERLAY_MARKER_ALPHA: u8 = 0x48u8
+/// UV scroll period in milliseconds (matches upstream `Util.getMillis() % 3000L / 3000.0F`).
+pub const OVERLAY_SCROLL_PERIOD_MS: u64 = 3000u64
+
+/// Reusable GPU handle and scratch buffers for `VolumeRendererOverlay`.
+pub struct VolumeRenderCache {
+    /// Uploaded 16x16 repeating forcefield texture ID (`0` when not yet uploaded).
+    pub forcefield_tex_id: u32
+    /// True once texture upload was attempted (avoids retrying every frame on failure).
+    pub tex_attempted: bool
+    /// Reusable 24-byte `RibbonVertex` buffer for outer volume quads (`GPU_MAT_VFX_ALPHA`).
+    pub vol_verts: Vec<u8>
+    /// Reusable triangle index buffer for outer volume quads.
+    pub vol_indices: Vec<u32>
+    /// Reusable 24-byte `RibbonVertex` buffer for 1x1x1 marker quads (`GPU_MAT_VFX_ADDITIVE`).
+    pub loc_verts: Vec<u8>
+    /// Reusable triangle index buffer for 1x1x1 marker quads.
+    pub loc_indices: Vec<u32>
+    /// Reusable camera-relative `BeamSegment` buffer for wireframe cube edges.
+    pub segments: Vec<marrow.BeamSegment>
+}
+
+/// Creates an empty `VolumeRenderCache`.
+pub fn VolumeRenderCache.new() -> VolumeRenderCache {
+    VolumeRenderCache {
+        forcefield_tex_id: 0u32
+        tex_attempted: false
+        vol_verts: Vec.new<u8>()
+        vol_indices: Vec.new<u32>()
+        loc_verts: Vec.new<u8>()
+        loc_indices: Vec.new<u32>()
+        segments: Vec.new<marrow.BeamSegment>()
+    }
+}
+
+/// Releases the uploaded forcefield texture handle (called in `on_shutdown`).
+pub fn VolumeRenderCache.destroy(mut c: VolumeRenderCache) needs { marrow.Gpu } {
+    if c.forcefield_tex_id != 0u32 {
+        let _: bool = marrow.Gpu.tex_destroy(c.forcefield_tex_id)
+        c.forcefield_tex_id = 0u32
+    }
+    c.tex_attempted = false
+    c.vol_verts.clear()
+    c.vol_indices.clear()
+    c.loc_verts.clear()
+    c.loc_indices.clear()
+    c.segments.clear()
+}
+
+/// Builds a clean-room 16x16 white-on-transparent diagonal-stripe forcefield RGBA8 tile
+/// (1024 bytes, seamlessly tileable on both axes, zero Mojang texture reuse).
+pub fn build_forcefield_rgba8() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+    let y: u64 = 0u64
+    while y < 16u64 {
+        let x: u64 = 0u64
+        while x < 16u64 {
+            let d: u64 = (x + y) & 15u64
+            let a: u8 = if d < 4u64 {
+                230u8
+            } else if d == 4u64 || d == 15u64 {
+                128u8
+            } else if d == 8u64 || d == 9u64 {
+                72u8
+            } else {
+                28u8
+            }
+            out.push(255u8)
+            out.push(255u8)
+            out.push(255u8)
+            out.push(a)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+priv fn ensure_forcefield_tex(mut c: VolumeRenderCache) needs { marrow.Gpu } {
+    if c.tex_attempted {
+        return
+    }
+    c.tex_attempted = true
+    let rgba: Vec<u8> = build_forcefield_rgba8()
+    let tid: u32 = marrow.Gpu.texture_upload_rgba8(
+        16u32,
+        16u32,
+        rgba.view_of(),
+        marrow.TEX_FLAG_NEAREST | marrow.TEX_FLAG_REPEAT,
+    )
+    c.forcefield_tex_id = tid
+}
+
+/// Returns `true` when the cubic volume `[pos-r, pos+r+1]` intersects the camera's
+/// `OVERLAY_CULL_DIST_BLOCKS` box (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn volume_intersects_camera(
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    range: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    cull_dist: f64,
+) -> bool {
+    let r: f64 = if range < 0i32 { 0.0f64 } else { range.to_f64() }
+    let min_x: f64 = tx.to_f64() - r
+    let min_y: f64 = ty.to_f64() - r
+    let min_z: f64 = tz.to_f64() - r
+    let max_x: f64 = tx.to_f64() + r + 1.0f64
+    let max_y: f64 = ty.to_f64() + r + 1.0f64
+    let max_z: f64 = tz.to_f64() + r + 1.0f64
+    max_x >= cam_x - cull_dist && min_x <= cam_x + cull_dist
+        && max_y >= cam_y - cull_dist && min_y <= cam_y + cull_dist
+        && max_z >= cam_z - cull_dist && min_z <= cam_z + cull_dist
+}
+
+priv fn push_vfx_vert(mut out: Vec<u8>, x: f32, y: f32, z: f32, u: f32, v: f32, rgba_le: u32) {
+    let tmp: [u8; 24] = [0u8; 24]
+    wire.put_f32_le(mut tmp, 0u64, x)
+    wire.put_f32_le(mut tmp, 4u64, y)
+    wire.put_f32_le(mut tmp, 8u64, z)
+    wire.put_f32_le(mut tmp, 12u64, u)
+    wire.put_f32_le(mut tmp, 16u64, v)
+    wire.put_u32_le(mut tmp, 20u64, rgba_le)
+    let i: u64 = 0u64
+    while i < 24u64 {
+        out.push(tmp[i])
+        i += 1u64
+    }
+}
+
+priv fn push_quad(
+    mut verts: Vec<u8>,
+    mut idxs: Vec<u32>,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+    uv0: f32,
+    uv1: f32,
+    rgba_le: u32,
+) {
+    let base: u32 = (verts.len() / marrow.GPU_VFX_VERTEX_BYTES).to_u32()
+    push_vfx_vert(mut verts, p0[0u64], p0[1u64], p0[2u64], uv1, uv1, rgba_le)
+    push_vfx_vert(mut verts, p1[0u64], p1[1u64], p1[2u64], uv1, uv0, rgba_le)
+    push_vfx_vert(mut verts, p2[0u64], p2[1u64], p2[2u64], uv0, uv0, rgba_le)
+    push_vfx_vert(mut verts, p3[0u64], p3[1u64], p3[2u64], uv0, uv1, rgba_le)
+    idxs.push(base)
+    idxs.push(base + 1u32)
+    idxs.push(base + 2u32)
+    idxs.push(base)
+    idxs.push(base + 2u32)
+    idxs.push(base + 3u32)
+}
+
+/// Appends the 6 faces (24 vertices, 36 indices) of a camera-relative axis-aligned box.
+pub fn append_vfx_box(
+    mut verts: Vec<u8>,
+    mut idxs: Vec<u32>,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    uv0: f32,
+    uv1: f32,
+    rgba: u32,
+) {
+    let col_le: u32 = marrow.pack_rgba_le(rgba)
+    // +X, -X, +Z, -Z, +Y, -Y (matching upstream VolumeRendererOverlay face order)
+    push_quad(mut verts, mut idxs, [x1, y0, z0], [x1, y0, z1], [x1, y1, z1], [x1, y1, z0], uv0, uv1, col_le)
+    push_quad(mut verts, mut idxs, [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], uv0, uv1, col_le)
+    push_quad(mut verts, mut idxs, [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], uv0, uv1, col_le)
+    push_quad(mut verts, mut idxs, [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0], uv0, uv1, col_le)
+    push_quad(mut verts, mut idxs, [x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1], uv0, uv1, col_le)
+    push_quad(mut verts, mut idxs, [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], uv0, uv1, col_le)
+}
+
+priv fn push_edge(
+    mut segs: Vec<marrow.BeamSegment>,
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    col_le: u32,
+    width_px: f32,
+) {
+    segs.push(marrow.BeamSegment {
+        rel_start: [ax, ay, az]
+        width: width_px
+        rel_end: [bx, by, bz]
+        glow_or_dash: 0.0f32
+        rgba_start: col_le
+        rgba_end: col_le
+        uv_flags: [marrow.BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16]
+    })
+}
+
+/// Appends the 12 wireframe edges of a camera-relative axis-aligned box.
+pub fn append_wireframe_box(
+    mut segs: Vec<marrow.BeamSegment>,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    rgba: u32,
+    width_px: f32,
+) {
+    let col_le: u32 = marrow.pack_rgba_le(rgba)
+    // Bottom
+    push_edge(mut segs, x0, y0, z0, x1, y0, z0, col_le, width_px)
+    push_edge(mut segs, x1, y0, z0, x1, y0, z1, col_le, width_px)
+    push_edge(mut segs, x1, y0, z1, x0, y0, z1, col_le, width_px)
+    push_edge(mut segs, x0, y0, z1, x0, y0, z0, col_le, width_px)
+    // Top
+    push_edge(mut segs, x0, y1, z0, x1, y1, z0, col_le, width_px)
+    push_edge(mut segs, x1, y1, z0, x1, y1, z1, col_le, width_px)
+    push_edge(mut segs, x1, y1, z1, x0, y1, z1, col_le, width_px)
+    push_edge(mut segs, x0, y1, z1, x0, y1, z0, col_le, width_px)
+    // Vertical
+    push_edge(mut segs, x0, y0, z0, x0, y1, z0, col_le, width_px)
+    push_edge(mut segs, x1, y0, z0, x1, y1, z0, col_le, width_px)
+    push_edge(mut segs, x1, y0, z1, x1, y1, z1, col_le, width_px)
+    push_edge(mut segs, x0, y0, z1, x0, y1, z1, col_le, width_px)
+}
+
+/// Computes the `[0.0, 1.0)` forcefield UV scroll offset from monotonic nanoseconds (3000 ms period).
+@budget(max_heap_allocs: 0)
+pub fn forcefield_uv_offset(monotonic_ns: u64) -> f32 {
+    let ms: u64 = (monotonic_ns / 1_000_000u64) % OVERLAY_SCROLL_PERIOD_MS
+    ms.to_f32() / 3000.0f32
+}
+
+/// Prunes removed overlays in `cam.dim` and submits all visible 3D volume/marker draws.
+pub fn render_volume_overlays(
+    mut overlays: VolumeOverlayStore,
+    mut cache: VolumeRenderCache,
+    states: BlockStateCache,
+    cam: marrow.CameraPose,
+    monotonic_ns: u64,
+) needs { marrow.Gpu, marrow.WorldRead } {
+    if overlays.entries.is_empty() {
+        return
+    }
+    if !std.f64.is_finite(cam.x) || !std.f64.is_finite(cam.y) || !std.f64.is_finite(cam.z) {
+        return
+    }
+
+    let can_verify: bool = states.can_verify_kind(.MegaTorch) && states.can_verify_kind(.DreadLamp)
+    let uv0: f32 = forcefield_uv_offset(monotonic_ns)
+
+    cache.vol_verts.clear()
+    cache.vol_indices.clear()
+    cache.loc_verts.clear()
+    cache.loc_indices.clear()
+    cache.segments.clear()
+
+    let i: u64 = 0u64
+    while i < overlays.entries.len() {
+        let e: VolumeOverlayEntry = overlays.entries[i]
+        // Never render overlays from other dimensions (fixes upstream #289).
+        if e.dim != cam.dim {
+            i += 1u64
+            continue
+        }
+        // Auto-remove if the loaded block is no longer a Mega Torch or Dread Lamp.
+        if can_verify && marrow.WorldRead.is_loaded(e.dim, e.x >> 4i32, e.z >> 4i32) {
+            let sid: u32 = marrow.WorldRead.get_block(e.dim, e.x, e.y, e.z)
+            if states.blocking_kind(sid).is_none() {
+                overlays.remove_at(i)
+                continue
+            }
+        }
+
+        let base_col: u32 = volume_color_rgba(e.color_index)
+        if e.show_volume && volume_intersects_camera(e.x, e.y, e.z, e.range, cam.x, cam.y, cam.z, OVERLAY_CULL_DIST_BLOCKS) {
+            // Clamp huge configured radii to a sane float-safe visual bound around the torch.
+            let vr: i32 = if e.range > 4096i32 { 4096i32 } else { e.range }
+            let rf: f64 = vr.to_f64()
+            let x0: f32 = (e.x.to_f64() - rf - OVERLAY_Z_BIAS - cam.x).to_f32()
+            let y0: f32 = (e.y.to_f64() - rf - OVERLAY_Z_BIAS - cam.y).to_f32()
+            let z0: f32 = (e.z.to_f64() - rf - OVERLAY_Z_BIAS - cam.z).to_f32()
+            let x1: f32 = (e.x.to_f64() + rf + 1.0f64 + OVERLAY_Z_BIAS - cam.x).to_f32()
+            let y1: f32 = (e.y.to_f64() + rf + 1.0f64 + OVERLAY_Z_BIAS - cam.y).to_f32()
+            let z1: f32 = (e.z.to_f64() + rf + 1.0f64 + OVERLAY_Z_BIAS - cam.z).to_f32()
+            let tile_rep: f32 = if vr < 1i32 { 1.0f32 } else { vr.to_f32() }
+            let uv1: f32 = tile_rep + uv0
+            append_vfx_box(
+                mut cache.vol_verts,
+                mut cache.vol_indices,
+                x0, y0, z0, x1, y1, z1,
+                uv0, uv1,
+                rgba_with_alpha(base_col, OVERLAY_VOLUME_ALPHA),
+            )
+            append_wireframe_box(mut cache.segments, x0, y0, z0, x1, y1, z1, base_col, OVERLAY_LINE_WIDTH_PX)
+        }
+
+        if e.show_location && volume_intersects_camera(e.x, e.y, e.z, 0i32, cam.x, cam.y, cam.z, OVERLAY_CULL_DIST_BLOCKS) {
+            let x0: f32 = (e.x.to_f64() - OVERLAY_Z_BIAS - cam.x).to_f32()
+            let y0: f32 = (e.y.to_f64() - OVERLAY_Z_BIAS - cam.y).to_f32()
+            let z0: f32 = (e.z.to_f64() - OVERLAY_Z_BIAS - cam.z).to_f32()
+            let x1: f32 = (e.x.to_f64() + 1.0f64 + OVERLAY_Z_BIAS - cam.x).to_f32()
+            let y1: f32 = (e.y.to_f64() + 1.0f64 + OVERLAY_Z_BIAS - cam.y).to_f32()
+            let z1: f32 = (e.z.to_f64() + 1.0f64 + OVERLAY_Z_BIAS - cam.z).to_f32()
+            append_vfx_box(
+                mut cache.loc_verts,
+                mut cache.loc_indices,
+                x0, y0, z0, x1, y1, z1,
+                0.0f32, 1.0f32,
+                rgba_with_alpha(base_col, OVERLAY_MARKER_ALPHA),
+            )
+            append_wireframe_box(mut cache.segments, x0, y0, z0, x1, y1, z1, base_col, OVERLAY_LINE_WIDTH_PX)
+        }
+        i += 1u64
+    }
+
+    let has_quads: bool = !cache.vol_indices.is_empty() || !cache.loc_indices.is_empty()
+    if has_quads {
+        ensure_forcefield_tex(mut cache)
+    }
+    let tid: u32 = cache.forcefield_tex_id
+    if !cache.vol_indices.is_empty() {
+        let _: bool = marrow.Gpu.vfx_draw(
+            marrow.GPU_MAT_VFX_ALPHA,
+            tid,
+            cache.vol_verts.view_of(),
+            cache.vol_indices.view_of(),
+        )
+    }
+    if !cache.loc_indices.is_empty() {
+        // Uses GPU_MAT_VFX_ADDITIVE on snap-83aa8ee9; switch to GPU_MAT_VFX_XRAY once TM-GAP-04 lands.
+        let _: bool = marrow.Gpu.vfx_draw(
+            marrow.GPU_MAT_VFX_ADDITIVE,
+            tid,
+            cache.loc_verts.view_of(),
+            cache.loc_indices.view_of(),
+        )
+    }
+    if !cache.segments.is_empty() {
+        marrow.Gpu.line_draw(cache.segments.view_of(), false)
+    }
+}

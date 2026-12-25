@@ -1,0 +1,253 @@
+namespace torchmaster
+
+// Declarative `MCNT` content registration harvested by `marrow fuse --compile`
+// via `register_content(mut pack: content.ContentPackBuilder)`.
+//
+// Registers all 4 upstream blocks (`megatorch`, `dreadlamp`,
+// `feral_flare_lantern`, `invisible_light`), exact `VoxelShape` boxes
+// (including explicit 0-box `BlockShapeBox.empty()` for `invisible_light`),
+// all 4 items (3 block items + `frozen_pearl`), and the
+// `torchmaster:torchmaster` creative tab linked strictly by `id_hash`.
+
+/// Exact RGB of vanilla `MapColor.COLOR_YELLOW` (`15066419` = `0xE5E533`) in `0xRRGGBBFF`.
+pub const MAP_COLOR_YELLOW: u32 = 0xE5E5_33FFu32
+/// Exact RGB of vanilla `MapColor.COLOR_BLACK` (`1644825` = `0x191919`) in `0xRRGGBBFF`.
+pub const MAP_COLOR_BLACK: u32 = 0x1919_19FFu32
+/// Exact `MapColor.NONE` (`0`).
+pub const MAP_COLOR_NONE: u32 = 0u32
+
+/// Exact `VoxelShape` for Mega Torch: `Block.box(6, 0, 6, 10, 16, 10)`.
+@budget(max_heap_allocs: 0)
+pub fn megatorch_shape() -> content.BlockShapeBox {
+    content.BlockShapeBox {
+        min_x: 6u8
+        min_y: 0u8
+        min_z: 6u8
+        max_x: 10u8
+        max_y: 16u8
+        max_z: 10u8
+    }
+}
+
+/// Exact `VoxelShape` for Dread Lamp: `Block.box(1, 1, 1, 15, 15, 15)`.
+@budget(max_heap_allocs: 0)
+pub fn dreadlamp_shape() -> content.BlockShapeBox {
+    content.BlockShapeBox {
+        min_x: 1u8
+        min_y: 1u8
+        min_z: 1u8
+        max_x: 15u8
+        max_y: 15u8
+        max_z: 15u8
+    }
+}
+
+/// Exact `VoxelShape` for Feral Flare Lantern: `Block.box(4, 0, 4, 12, 16, 12)`.
+@budget(max_heap_allocs: 0)
+pub fn feral_flare_lantern_shape() -> content.BlockShapeBox {
+    content.BlockShapeBox {
+        min_x: 4u8
+        min_y: 0u8
+        min_z: 4u8
+        max_x: 12u8
+        max_y: 16u8
+        max_z: 12u8
+    }
+}
+
+/// Exact empty `VoxelShape` for Invisible Light (`Shapes.empty()`, non-selectable and non-colliding).
+@budget(max_heap_allocs: 0)
+pub fn invisible_light_shape() -> content.BlockShapeBox {
+    content.BlockShapeBox.empty()
+}
+
+priv fn make_block_item_def(model_id: u32) -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 64u16
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_BLOCK_ITEM
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 1.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        flags: 0u32
+        block_id: 0u32
+        model_id
+        tab_id: content.CREATIVE_TAB_UNASSIGNED
+    }
+}
+
+priv fn make_frozen_pearl_def() -> content.ItemDef {
+    content.ItemDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        max_stack: 64u16
+        durability: 0u32
+        rarity: content.RARITY_COMMON
+        category: content.ITEM_PLAIN
+        attack_dmg: 0.0f32
+        attack_speed: 0.0f32
+        mining_speed: 1.0f32
+        harvest_tier: 0u8
+        enchantability: 0u16
+        armor_slot: content.ARMOR_NONE
+        armor_pts: 0.0f32
+        toughness: 0.0f32
+        knockback_res: 0.0f32
+        energy_cap: 0u64
+        nutrition: 0u16
+        saturation: 0.0f32
+        // Client consumes in-air `use()` to avoid offhand fallthrough while still
+        // sending `ServerboundUseItemPacket`; `useOn()` stays `PASS` so right-clicking
+        // a block falls through to `use()` just like upstream `FrozenPearlItem`.
+        flags: content.ITEM_CONSUME_USE_CLIENT
+        block_id: 0u32
+        model_id: 4u32
+        tab_id: content.CREATIVE_TAB_UNASSIGNED
+    }
+}
+
+/// Registers all `torchmaster` blocks, shapes, items, and creative tab into `pack`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    // 1. Mega Torch: strength(1.0, 1.0), light 15, COLOR_YELLOW, axe-mineable (no required tool),
+    //    waterloggable (default false), shape (6,0,6..10,16,10).
+    //    Note: BlockSoundSets.WOOD awaits Pillar E `BlockDef` sound-set wiring.
+    pack.add_block_with_shape(
+        TM_NS,
+        PATH_MEGATORCH,
+        content.BlockDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            hardness: 1.0f32
+            blast_res: 1.0f32
+            light_level: 15u8
+            min_tool_tier: 0u8
+            tool_kind_mask: content.TOOL_AXE
+            render_layer: content.RENDER_CUTOUT
+            flags: content.BLK_TICKLESS | content.BLK_WATERLOGGABLE | content.BLK_SUB_BOX_SHAPE
+            state_bits: content.STATE_WATERLOGGED
+            model_id: 1u32
+            loot_table_id: 0u32
+            map_color: MAP_COLOR_YELLOW
+        },
+        megatorch_shape(),
+    )
+
+    // 2. Dread Lamp: strength(1.0, 1.0), light 15, COLOR_BLACK, pickaxe-mineable (no required tool),
+    //    cutout glass inner faces, waterloggable (default false), shape (1,1,1..15,15,15).
+    //    Note: BlockSoundSets.WOOD awaits Pillar E `BlockDef` sound-set wiring.
+    pack.add_block_with_shape(
+        TM_NS,
+        PATH_DREADLAMP,
+        content.BlockDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            hardness: 1.0f32
+            blast_res: 1.0f32
+            light_level: 15u8
+            min_tool_tier: 0u8
+            tool_kind_mask: content.TOOL_PICKAXE
+            render_layer: content.RENDER_CUTOUT
+            flags: content.BLK_TICKLESS | content.BLK_WATERLOGGABLE | content.BLK_SUB_BOX_SHAPE
+            state_bits: content.STATE_WATERLOGGED
+            model_id: 2u32
+            loot_table_id: 0u32
+            map_color: MAP_COLOR_BLACK
+        },
+        dreadlamp_shape(),
+    )
+
+    // 3. Feral Flare Lantern: strength(1.0, 1.0), light 15, COLOR_YELLOW, pickaxe-mineable
+    //    (no required tool), 6-way `facing = clickedFace.getOpposite()` (`BLK_FACE_CLICKED`),
+    //    non-tickless (`PushReaction.IMMOVEABLE`, matching upstream `EntityBlock`), shape (4,0,4..12,16,12).
+    //    Note: BlockSoundSets.LANTERN awaits Pillar E `BlockDef` sound-set wiring.
+    pack.add_block_with_shape(
+        TM_NS,
+        PATH_FERAL_FLARE_LANTERN,
+        content.BlockDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            hardness: 1.0f32
+            blast_res: 1.0f32
+            light_level: 15u8
+            min_tool_tier: 0u8
+            tool_kind_mask: content.TOOL_PICKAXE
+            render_layer: content.RENDER_CUTOUT
+            flags: content.BLK_SUB_BOX_SHAPE | content.BLK_FACE_CLICKED
+            state_bits: content.STATE_FACING_6
+            model_id: 3u32
+            loot_table_id: 0u32
+            map_color: MAP_COLOR_YELLOW
+        },
+        feral_flare_lantern_shape(),
+    )
+
+    // 4. Invisible Light: light 15, replaceable (blocks & fluids), no collision, explicit empty
+    //    outline/collision/occlusion shape (non-selectable), no item, empty loot table.
+    //    Note: `props.air()` + `RenderShape.INVISIBLE` awaits `TM-GAP-03` (`BLK_AIR`).
+    pack.add_block_with_shape(
+        TM_NS,
+        PATH_INVISIBLE_LIGHT,
+        content.BlockDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            hardness: 0.0f32
+            blast_res: 0.0f32
+            light_level: 15u8
+            min_tool_tier: 0u8
+            tool_kind_mask: 0u16
+            render_layer: content.RENDER_CUTOUT
+            flags: content.BLK_TICKLESS
+                | content.BLK_REPLACEABLE
+                | content.BLK_NO_COLLISION
+                | content.BLK_SUB_BOX_SHAPE
+            state_bits: 0u16
+            model_id: 4u32
+            loot_table_id: 0u32
+            map_color: MAP_COLOR_NONE
+        },
+        invisible_light_shape(),
+    )
+
+    // Items assigned to `torchmaster:torchmaster` strictly by `id_hash` (never raw tab index).
+    pack.add_item_in_tab(TM_NS, PATH_MEGATORCH, make_block_item_def(1u32), TM_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(TM_NS, PATH_DREADLAMP, make_block_item_def(2u32), TM_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(TM_NS, PATH_FERAL_FLARE_LANTERN, make_block_item_def(3u32), TM_NS, CREATIVE_TAB_PATH)
+    pack.add_item_in_tab(TM_NS, PATH_FROZEN_PEARL, make_frozen_pearl_def(), TM_NS, CREATIVE_TAB_PATH)
+
+    // Creative tab with icon `torchmaster:megatorch` linked by `id_hash`.
+    pack.add_creative_tab_with_icon(
+        TM_NS,
+        CREATIVE_TAB_PATH,
+        CREATIVE_TAB_TITLE_KEY,
+        content.CreativeTabDef {
+            id_hash: 0u64
+            name_off: 0u32
+            name_len: 0u32
+            title_off: 0u32
+            title_len: 0u32
+            icon_item_id: content.CREATIVE_TAB_ICON_NONE
+            sort_order: 0u16
+            flags: 0u16
+        },
+        TM_NS,
+        PATH_MEGATORCH,
+    )
+}

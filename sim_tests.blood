@@ -1,0 +1,523 @@
+namespace torchmaster
+
+// `marrow.SimHost` integration tests covering:
+// - Block placement, break, waterlog-bucket passthrough, and stale-torch self-healing
+// - Feral Flare Lantern light placement, hardcap (including 0), min-light threshold,
+//   line-of-sight blocking through walls, LoS toggle clearing + 100-tick cooldown,
+//   multi-lantern shared-light ownership, and cleanup on break
+// - Frozen Pearl exact `[-15..=15]^3` boundary clearing, sound playback, and `cancel_event()`
+// - Server-authoritative `NetC2s` anti-exploit (spoofed coords, no session, out-of-reach,
+//   wrong dim, dead player, spectator, rate limiting, malformed bytes)
+// - `/torchmaster` commands as op (`2..4`) and non-op (`0..1`)
+// - Save -> reload persistence, corrupt-blob fallback, and zero ghost screens
+// - GUI actions (volume toggle, 12-color cycle, done, lantern LoS) and 3D overlay
+//   per-dimension isolation + auto-prune on block break
+
+priv const ST_STONE: u32 = 1u32
+priv const ST_WATER: u32 = 2u32
+priv const ST_MT_DRY: u32 = 10u32
+priv const ST_MT_WET: u32 = 11u32
+priv const ST_DL_DRY: u32 = 12u32
+priv const ST_DL_WET: u32 = 13u32
+priv const ST_FL_DOWN: u32 = 20u32
+priv const ST_FL_NORTH: u32 = 22u32
+priv const ST_INV_LIGHT: u32 = 30u32
+
+priv fn setup_tm_sim(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let _: bool = marrow.sim_set_dimension_name(sim, 0i32, "minecraft:overworld")
+    let _: bool = marrow.sim_set_dimension_name(sim, -1i32, "minecraft:the_nether")
+    marrow.sim_set_world_info(sim, 0i32, marrow.WorldInfo {
+        min_y: -64i32
+        height: 384i32
+        ..marrow.world_info_empty()
+    })
+    let full: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32]
+    let mt_box: [f32; 6] = [0.375f32, 0.0f32, 0.375f32, 0.625f32, 1.0f32, 0.625f32]
+    let fl_box: [f32; 6] = [0.25f32, 0.0f32, 0.25f32, 0.75f32, 1.0f32, 0.75f32]
+    let empty: [f32; 0] = []
+    marrow.sim_register_block_state(sim, ST_STONE, "minecraft:stone", true, marrow.BLOCK_KNOWN, 1.5f32, full)
+    marrow.sim_register_block_state(sim, ST_WATER, "minecraft:water", true, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER, 100.0f32, empty)
+    marrow.sim_register_block_state(sim, ST_MT_DRY, "torchmaster:megatorch[waterlogged=false]", true, marrow.BLOCK_KNOWN, 1.0f32, mt_box)
+    marrow.sim_register_block_state(sim, ST_MT_WET, "torchmaster:megatorch[waterlogged=true]", false, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER, 1.0f32, mt_box)
+    marrow.sim_register_block_state(sim, ST_DL_DRY, "torchmaster:dreadlamp[waterlogged=false]", true, marrow.BLOCK_KNOWN, 1.0f32, full)
+    marrow.sim_register_block_state(sim, ST_DL_WET, "torchmaster:dreadlamp[waterlogged=true]", false, marrow.BLOCK_KNOWN | marrow.BLOCK_FLUID_WATER, 1.0f32, full)
+    marrow.sim_register_block_state(sim, ST_FL_DOWN, "torchmaster:feral_flare_lantern[facing=down]", false, marrow.BLOCK_KNOWN, 1.0f32, fl_box)
+    marrow.sim_register_block_state(sim, ST_FL_NORTH, "torchmaster:feral_flare_lantern[facing=north]", true, marrow.BLOCK_KNOWN, 1.0f32, fl_box)
+    marrow.sim_register_block_state(sim, ST_INV_LIGHT, "torchmaster:invisible_light", true, marrow.BLOCK_KNOWN | marrow.BLOCK_REPLACEABLE, 0.0f32, empty)
+
+    let cx: i32 = -2i32
+    while cx <= 2i32 {
+        let cz: i32 = -2i32
+        while cz <= 2i32 {
+            marrow.sim_set_chunk_loaded(sim, 0i32, cx, cz, true)
+            cz += 1i32
+        }
+        cx += 1i32
+    }
+    let ents: [str; 3] = ["minecraft:zombie", "minecraft:pig", "minecraft:bat"]
+    marrow.sim_set_registry_ids(sim, content.id_hash_full(REGISTRY_ENTITY_TYPE), ents)
+}
+
+priv fn add_player(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, dim: i32, x: f64, y: f64, z: f64, hp: f32, gm: u8) {
+    let _: ai.EntityId = marrow.sim_add_player(sim, pid, dim, marrow.Vec3d { x, y, z })
+    marrow.sim_set_player_vitals(sim, pid, .Some(marrow.PlayerVitals {
+        health: hp
+        max_health: 20.0f32
+        game_mode: gm
+        ..marrow.player_vitals_empty()
+    }))
+}
+
+priv fn place_ev(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, pid: u32, dim: i32, x: i32, y: i32, z: i32, sid: u32, bh: u64) needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    marrow.WorldWrite.set_block(dim, x, y, z, sid)
+    marrow.sim_set_event_context(sim, marrow.EventContext {
+        player_id: pid, dim, x, y, z, block_state_id: sid, block_hash: bh,
+        ..marrow.event_context_empty()
+    })
+    on_block_place()
+}
+
+test "sim_place_waterlog_stale_cleanup_and_persistence" {
+    let sim = marrow.sim_new()
+    setup_tm_sim(sim)
+    add_player(sim, 1u32, 0i32, 0.5f64, 64.0f64, 2.5f64, 20.0f32, marrow.GAME_MODE_SURVIVAL)
+    let h: KnownHashes = KnownHashes.compute()
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+
+        place_ev(sim, 1u32, 0i32, 0i32, 64i32, 0i32, ST_MT_DRY, h.megatorch)
+        place_ev(sim, 1u32, 0i32, 4i32, 64i32, 0i32, ST_DL_DRY, h.dreadlamp)
+
+        // Water bucket right-click passes through (not cancelled) so SimpleWaterloggedBlock works.
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+            block_hash: h.megatorch, item_hash: h.item_water_bucket,
+            ..marrow.event_context_empty()
+        })
+        on_block_interact()
+        assert !marrow.sim_event_cancelled(sim)
+
+        // Waterlogged Mega Torch must NOT be pruned as stale.
+        marrow.WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, ST_MT_WET)
+        // Simulate `/setblock` removing Dread Lamp without firing `on_block_break`.
+        marrow.WorldWrite.set_block(0i32, 4i32, 64i32, 0i32, 0u32)
+        on_server_tick()
+
+        // Empty-hand right-click opens volume screen and cancels event.
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+            block_hash: h.megatorch, item_hash: 0u64,
+            ..marrow.event_context_empty()
+        })
+        on_block_interact()
+        assert marrow.sim_event_cancelled(sim)
+
+        // Toggle overlay on, cycle color once, then verify render skips other dimension.
+        marrow.sim_set_gui_screen(sim, true, SCREEN_ID_VOLUME.to_u32())
+        marrow.sim_click(sim, UI_ID_VOL_TOGGLE)
+        on_hud_2d()
+        marrow.sim_click(sim, UI_ID_VOL_COLOR)
+        on_hud_2d()
+
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose { dim: -1i32, x: 0.0f64, y: 65.0f64, z: 5.0f64, ..marrow.camera_pose_empty() })
+        on_world_render_instanced()
+        let vfx_other: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 { st.vfx.vfx_draws.len() })
+        assert vfx_other == 0u64
+
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose { dim: 0i32, x: 0.0f64, y: 65.0f64, z: 5.0f64, ..marrow.camera_pose_empty() })
+        on_world_render_instanced()
+        let vfx_same: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 { st.vfx.vfx_draws.len() })
+        assert vfx_same == 2u64 // volume alpha + 1x1x1 marker additive
+
+        // Save and reload: Mega Torch persists, Dread Lamp stays pruned, UI & overlays cleared (no ghost screen!).
+        on_world_save()
+        on_world_load()
+        let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
+            assert false
+            return
+        }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        assert sl[0u64].lights.total == 1u64
+        assert sl[0u64].lights.get_kind(0i32, 0i32, 64i32, 0i32) == .Some(.MegaTorch)
+        assert sl[0u64].lights.get_kind(0i32, 4i32, 64i32, 0i32).is_none()
+        assert sl[0u64].ui.screen == .None
+        assert sl[0u64].overlays.entries.is_empty()
+        marrow.state_release<std.Box<LiveState>>(move lease)
+
+        // Corrupt save blob fails closed to empty with zero traps.
+        let junk: [u8; 32] = [0xABu8; 32]
+        assert marrow.Save.save_blob(SAVE_KEY_WORLD, junk)
+        on_world_load()
+        let .Ready { lease: l2 } = marrow.state_try_claim<std.Box<LiveState>>() else {
+            assert false
+            return
+        }
+        let sl2: [LiveState] = std.Box.view_of_mut<LiveState>(mut l2.value)
+        assert sl2[0u64].lights.total == 0u64
+        assert sl2[0u64].ui.screen == .None
+        marrow.state_release<std.Box<LiveState>>(move l2)
+
+        on_shutdown()
+        marrow.state_drop<std.Box<LiveState>>()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_feral_flare_lantern_los_hardcap_ownership_and_frozen_pearl" {
+    let sim = marrow.sim_new()
+    setup_tm_sim(sim)
+    add_player(sim, 1u32, 0i32, 0.5f64, 64.0f64, 2.5f64, 20.0f32, marrow.GAME_MODE_SURVIVAL)
+    let h: KnownHashes = KnownHashes.compute()
+
+    provide { marrow.SimHost(sim) } {
+        // Fast tick rate & small radius for deterministic test coverage.
+        marrow.Save.cfg_set("torchmaster.feralFlareRadius", "4")
+        marrow.Save.cfg_set("torchmaster.feralFlareTickRate", "1")
+        marrow.Save.cfg_set("torchmaster.feralFlareMinLightLevel", "10")
+        marrow.Save.cfg_set("torchmaster.feralFlareLanternLightCountHardcap", "6")
+        on_init()
+        on_world_load()
+
+        // Stone floor at y=63 so WORLD_SURFACE is 64 (caps y <= 68).
+        marrow.WorldWrite.fill_box(0i32, -6i32, 63i32, -6i32, 6i32, 63i32, 6i32, ST_STONE)
+        // Solid stone wall at x = 2 separating x <= 1 from x >= 3.
+        marrow.WorldWrite.fill_box(0i32, 2i32, 60i32, -6i32, 2i32, 70i32, 6i32, ST_STONE)
+
+        place_ev(sim, 1u32, 0i32, 0i32, 65i32, 0i32, ST_FL_DOWN, h.feral_flare_lantern)
+
+        // Tick until hardcap (6) is hit.
+        let t: u64 = 0u64
+        while t < 80u64 {
+            on_server_tick()
+            t += 1u64
+        }
+        let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        assert sl[0u64].lanterns.items[0u64].child_lights.len() == 6u64
+        let first_light: BlockPos3 = sl[0u64].lanterns.items[0u64].child_lights[0u64]
+        marrow.state_release<std.Box<LiveState>>(move lease)
+        assert marrow.WorldRead.get_block(0i32, first_light.x, first_light.y, first_light.z) == ST_INV_LIGHT
+
+        // Open lantern screen and toggle LoS ON via NetC2s -> clears old lights + sets 100-tick cooldown!
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 0i32, y: 65i32, z: 0i32,
+            block_hash: h.feral_flare_lantern,
+            ..marrow.event_context_empty()
+        })
+        on_block_interact()
+        assert marrow.sim_event_cancelled(sim)
+
+        let pkt: Vec<u8> = encode_c2s(.ToggleLanternLos { dim: 0i32, x: 0i32, y: 65i32, z: 0i32 })
+        marrow.sim_push_packet(sim, h.ch_c2s, 1u32, pkt.view_of())
+        on_net_c2s()
+
+        assert marrow.WorldRead.get_block(0i32, first_light.x, first_light.y, first_light.z) == 0u32
+
+        // During cooldown (first 90 ticks), zero lights placed.
+        let ct: u64 = 0u64
+        while ct < 90u64 {
+            on_server_tick()
+            ct += 1u64
+        }
+        let .Ready { lease: lc } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let slc: [LiveState] = std.Box.view_of_mut<LiveState>(mut lc.value)
+        assert slc[0u64].lanterns.items[0u64].use_line_of_sight
+        assert slc[0u64].lanterns.items[0u64].child_lights.is_empty()
+        marrow.state_release<std.Box<LiveState>>(move lc)
+
+        // After cooldown expires, every placed light must be on the visible side (x < 2, never behind wall x=2!).
+        let lt: u64 = 0u64
+        while lt < 120u64 {
+            on_server_tick()
+            lt += 1u64
+        }
+        let .Ready { lease: ll } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let sll: [LiveState] = std.Box.view_of_mut<LiveState>(mut ll.value)
+        let cnt: u64 = sll[0u64].lanterns.items[0u64].child_lights.len()
+        assert cnt > 0u64 && cnt <= 6u64
+        let ci: u64 = 0u64
+        while ci < cnt {
+            let cp: BlockPos3 = sll[0u64].lanterns.items[0u64].child_lights[ci]
+            assert cp.x < 2i32
+            assert cp.y >= 64i32 // cannot see through solid floor at y=63
+            ci += 1u64
+        }
+        let shared: BlockPos3 = sll[0u64].lanterns.items[0u64].child_lights[0u64]
+        // Add a second lantern also claiming `shared`; breaking lantern 0 must keep `shared`!
+        assert sll[0u64].lanterns.register(0i32, -3i32, 65i32, 0i32)
+        sll[0u64].lanterns.items[1u64].child_lights.push(shared)
+        marrow.state_release<std.Box<LiveState>>(move ll)
+        marrow.WorldWrite.set_block(0i32, -3i32, 65i32, 0i32, ST_FL_NORTH)
+
+        // Break lantern 0.
+        marrow.WorldWrite.set_block(0i32, 0i32, 65i32, 0i32, 0u32)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 0i32, y: 65i32, z: 0i32,
+            block_hash: h.feral_flare_lantern,
+            ..marrow.event_context_empty()
+        })
+        on_block_break()
+        assert marrow.WorldRead.get_block(0i32, shared.x, shared.y, shared.z) == ST_INV_LIGHT
+
+        // Frozen Pearl: clears exact [-15..=15] around (0, 64, 0), leaves +16 untouched!
+        marrow.WorldWrite.set_block(0i32, 15i32, 64i32, 15i32, ST_INV_LIGHT)
+        marrow.WorldWrite.set_block(0i32, -15i32, 79i32, -15i32, ST_INV_LIGHT)
+        marrow.WorldWrite.set_block(0i32, 16i32, 64i32, 0i32, ST_INV_LIGHT)
+
+        // `useOn` passes through (not cancelled).
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 0i32, y: 63i32, z: 0i32,
+            face: 1u8, block_state_id: ST_STONE, item_hash: h.frozen_pearl,
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        assert !marrow.sim_event_cancelled(sim)
+        assert marrow.WorldRead.get_block(0i32, 15i32, 64i32, 15i32) == ST_INV_LIGHT
+
+        // In-air `use` clears around acting player's mirrored blockPosition (0, 64, 0)
+        // even when `ev.x/y/z` are zeroed by `HostCoreRuntime.dispatchItemAction(inAir=true)`.
+        add_player(sim, 9u32, 0i32, 0.5f64, 64.0f64, 0.5f64, 20.0f32, marrow.GAME_MODE_SURVIVAL)
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 9u32, dim: 0i32, x: 0i32, y: 0i32, z: 0i32,
+            face: 255u8, block_state_id: 0u32, item_hash: h.frozen_pearl,
+            ..marrow.event_context_empty()
+        })
+        on_item_action()
+        assert marrow.sim_event_cancelled(sim)
+        assert marrow.WorldRead.get_block(0i32, shared.x, shared.y, shared.z) == 0u32
+        assert marrow.WorldRead.get_block(0i32, 15i32, 64i32, 15i32) == 0u32
+        assert marrow.WorldRead.get_block(0i32, -15i32, 79i32, -15i32) == 0u32
+        assert marrow.WorldRead.get_block(0i32, 16i32, 64i32, 0i32) == ST_INV_LIGHT
+
+        let snd_cnt: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 { st.sounds.len() })
+        assert snd_cnt == 1u64
+
+        // Hardcap = 0 disables placement completely.
+        marrow.Save.cfg_set("torchmaster.feralFlareLanternLightCountHardcap", "0")
+        on_config_reload()
+        let zt: u64 = 0u64
+        while zt < 30u64 {
+            on_server_tick()
+            zt += 1u64
+        }
+        let .Ready { lease: lz } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let slz: [LiveState] = std.Box.view_of_mut<LiveState>(mut lz.value)
+        assert slz[0u64].lanterns.total_child_lights() == 0u64
+        marrow.state_release<std.Box<LiveState>>(move lz)
+
+        on_shutdown()
+        marrow.state_drop<std.Box<LiveState>>()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_anti_exploit_c2s_and_command_permissions" {
+    let sim = marrow.sim_new()
+    setup_tm_sim(sim)
+    add_player(sim, 1u32, 0i32, 0.5f64, 64.0f64, 1.5f64, 20.0f32, marrow.GAME_MODE_SURVIVAL)  // valid
+    add_player(sim, 2u32, 0i32, 20.0f64, 64.0f64, 0.0f64, 20.0f32, marrow.GAME_MODE_SURVIVAL) // out of reach
+    add_player(sim, 3u32, -1i32, 0.5f64, 64.0f64, 1.5f64, 20.0f32, marrow.GAME_MODE_SURVIVAL) // wrong dim
+    add_player(sim, 4u32, 0i32, 0.5f64, 64.0f64, 1.5f64, 0.0f32, marrow.GAME_MODE_SURVIVAL)   // dead
+    add_player(sim, 5u32, 0i32, 0.5f64, 64.0f64, 1.5f64, 20.0f32, marrow.GAME_MODE_SPECTATOR) // spectator
+    let h: KnownHashes = KnownHashes.compute()
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_world_load()
+        place_ev(sim, 1u32, 0i32, 0i32, 64i32, 0i32, ST_FL_NORTH, h.feral_flare_lantern)
+        place_ev(sim, 1u32, 0i32, 2i32, 64i32, 0i32, ST_MT_DRY, h.megatorch)
+
+        let pkt: Vec<u8> = encode_c2s(.ToggleLanternLos { dim: 0i32, x: 0i32, y: 64i32, z: 0i32 })
+        // Player 1 has NO open session yet -> rejected.
+        marrow.sim_push_packet(sim, h.ch_c2s, 1u32, pkt.view_of())
+        // Malformed packet -> rejected.
+        let bad: [u8; 3] = [1u8, 1u8, 0xFFu8]
+        marrow.sim_push_packet(sim, h.ch_c2s, 1u32, bad)
+        on_net_c2s()
+
+        // Seed sessions for invalid players 2..5 and verify all are still rejected.
+        let pid: u32 = 2u32
+        while pid <= 5u32 {
+            let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+            sl[0u64].sessions.push(OpenSession { player_id: pid, kind: .Lantern, dim: 0i32, x: 0i32, y: 64i32, z: 0i32 })
+            marrow.state_release<std.Box<LiveState>>(move lease)
+            marrow.sim_push_packet(sim, h.ch_c2s, pid, pkt.view_of())
+            pid += 1u32
+        }
+        on_net_c2s()
+
+        let .Ready { lease: l1 } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let sl1: [LiveState] = std.Box.view_of_mut<LiveState>(mut l1.value)
+        assert !sl1[0u64].lanterns.items[0u64].use_line_of_sight
+        marrow.state_release<std.Box<LiveState>>(move l1)
+
+        // Commands: non-op (0 and 1) denied; op (2) allowed; unrelated command untouched.
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 0u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "torchmaster torchdump")
+        on_command_exec()
+        assert marrow.sim_event_cancelled(sim)
+
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 1u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "/torchmaster entitydump")
+        on_command_exec()
+        assert marrow.sim_event_cancelled(sim)
+
+        let .Ready { lease: l2 } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let sl2: [LiveState] = std.Box.view_of_mut<LiveState>(mut l2.value)
+        assert sl2[0u64].torch_dump_count == 0u32
+        assert sl2[0u64].entity_dump_count == 0u32
+        assert sl2[0u64].last_notice.key == "torchmaster.command.permission_denied"
+        marrow.state_release<std.Box<LiveState>>(move l2)
+
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 2u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "torchmaster torchdump")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "torchmaster entitydump")
+        on_command_exec()
+        marrow.sim_set_command_text(sim, "torchmaster try_setup_siege")
+        on_command_exec()
+
+        let .Ready { lease: l3 } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let sl3: [LiveState] = std.Box.view_of_mut<LiveState>(mut l3.value)
+        assert sl3[0u64].torch_dump_count == 1u32
+        assert sl3[0u64].entity_dump_count == 1u32
+        assert sl3[0u64].known_entity_names.len() == 3u64
+        assert sl3[0u64].last_notice.key == "torchmaster.command.try_setup_siege.unavailable"
+        marrow.state_release<std.Box<LiveState>>(move l3)
+
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 0u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "say hello")
+        on_command_exec()
+        assert !marrow.sim_event_cancelled(sim)
+
+        on_shutdown()
+        marrow.state_drop<std.Box<LiveState>>()
+    }
+    marrow.sim_close(move sim)
+}
+
+test "sim_min_light_child_prune_rate_limit_s2c_and_input" {
+    let sim = marrow.sim_new()
+    setup_tm_sim(sim)
+    add_player(sim, 1u32, 0i32, 0.5f64, 64.0f64, 1.5f64, 20.0f32, marrow.GAME_MODE_SURVIVAL)
+    let h: KnownHashes = KnownHashes.compute()
+
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set("torchmaster.feralFlareRadius", "2")
+        marrow.Save.cfg_set("torchmaster.feralFlareTickRate", "1")
+        marrow.Save.cfg_set("torchmaster.feralFlareMinLightLevel", "10")
+        marrow.Save.cfg_set("torchmaster.feralFlareLanternLightCountHardcap", "10")
+        on_init()
+        on_world_load()
+
+        // Fill floor & ceiling and mark every air cell in [-2..=2] x [60..=70] x [-2..=2] with block_light = 12 (>= 10).
+        marrow.WorldWrite.fill_box(0i32, -3i32, 63i32, -3i32, 3i32, 63i32, 3i32, ST_STONE)
+        let _: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut st: marrow.SimState| -> u32 {
+            let x: i32 = -3i32
+            while x <= 3i32 {
+                let y: i32 = 60i32
+                while y <= 70i32 {
+                    let z: i32 = -3i32
+                    while z <= 3i32 {
+                        st.dims[0u64].lights.insert(marrow.pack_block_pos(x, y, z), 0x0Cu8)
+                        z += 1i32
+                    }
+                    y += 1i32
+                }
+                x += 1i32
+            }
+            0u32
+        })
+
+        place_ev(sim, 1u32, 0i32, 0i32, 64i32, 0i32, ST_FL_DOWN, h.feral_flare_lantern)
+        let t: u64 = 0u64
+        while t < 40u64 {
+            on_server_tick()
+            t += 1u64
+        }
+        // Zero lights placed because every candidate already has block_light 12 >= 10.
+        let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+        assert sl[0u64].lanterns.items[0u64].child_lights.is_empty()
+        // Seed a child light whose block was replaced by stone -> checkNextChildLight prunes it.
+        sl[0u64].lanterns.items[0u64].child_lights.push(BlockPos3 { x: 1i32, y: 64i32, z: 0i32 })
+        marrow.state_release<std.Box<LiveState>>(move lease)
+        marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 0i32, ST_STONE)
+        on_server_tick()
+        let .Ready { lease: lp } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let slp: [LiveState] = std.Box.view_of_mut<LiveState>(mut lp.value)
+        assert slp[0u64].lanterns.items[0u64].child_lights.is_empty()
+        marrow.state_release<std.Box<LiveState>>(move lp)
+
+        // Open lantern screen, hover & render, click LoS toggle, close via Escape.
+        marrow.sim_set_event_context(sim, marrow.EventContext {
+            player_id: 1u32, dim: 0i32, x: 0i32, y: 64i32, z: 0i32,
+            block_hash: h.feral_flare_lantern,
+            ..marrow.event_context_empty()
+        })
+        on_block_interact()
+        marrow.sim_set_gui_screen(sim, true, SCREEN_ID_LANTERN.to_u32())
+        marrow.sim_set_hovered(sim, UI_ID_LANTERN_LOS)
+        on_hud_2d()
+        on_client_tick()
+        marrow.sim_click(sim, UI_ID_LANTERN_LOS)
+        on_hud_2d()
+
+        // Rate limit: send 20 ToggleLanternLos packets in one tick -> only 16 accepted (even -> back to false),
+        // then 17th+ dropped (so 17 toggles stays false, NOT true!).
+        let pkt: Vec<u8> = encode_c2s(.ToggleLanternLos { dim: 0i32, x: 0i32, y: 64i32, z: 0i32 })
+        let ri: u64 = 0u64
+        while ri < 17u64 {
+            marrow.sim_push_packet(sim, h.ch_c2s, 1u32, pkt.view_of())
+            ri += 1u64
+        }
+        on_net_c2s()
+        let .Ready { lease: lr } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let slr: [LiveState] = std.Box.view_of_mut<LiveState>(mut lr.value)
+        assert !slr[0u64].lanterns.items[0u64].use_line_of_sight
+        marrow.state_release<std.Box<LiveState>>(move lr)
+
+        // Escape closes screen.
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        on_input()
+        let .Ready { lease: le } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let sle: [LiveState] = std.Box.view_of_mut<LiveState>(mut le.value)
+        assert sle[0u64].ui.screen == .None
+        marrow.state_release<std.Box<LiveState>>(move le)
+
+        // S2C packets + player join/leave.
+        let s_cfg: Vec<u8> = encode_s2c(.SyncConfig { mega_radius: 40i32, dread_radius: 24i32, beginner_tooltips: false })
+        marrow.sim_push_packet(sim, h.ch_s2c, 0u32, s_cfg.view_of())
+        let s_open: Vec<u8> = encode_s2c(.OpenLanternScreen { dim: 0i32, x: 0i32, y: 64i32, z: 0i32, use_los: true })
+        marrow.sim_push_packet(sim, h.ch_s2c, 0u32, s_open.view_of())
+        let s_close: Vec<u8> = encode_s2c(.CloseScreen)
+        marrow.sim_push_packet(sim, h.ch_s2c, 0u32, s_close.view_of())
+        on_net_s2c()
+
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, ..marrow.event_context_empty() })
+        on_player_join()
+        on_player_leave()
+
+        let .Ready { lease: lf } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let slf: [LiveState] = std.Box.view_of_mut<LiveState>(mut lf.value)
+        assert slf[0u64].cfg.mega_torch_radius == 40i32
+        assert slf[0u64].cfg.dread_lamp_radius == 24i32
+        assert !slf[0u64].cfg.beginner_tooltips
+        assert slf[0u64].ui.screen == .None
+        assert slf[0u64].sessions.is_empty()
+        assert slf[0u64].rate_limits.is_empty()
+        marrow.state_release<std.Box<LiveState>>(move lf)
+
+        on_shutdown()
+        marrow.state_drop<std.Box<LiveState>>()
+    }
+    marrow.sim_close(move sim)
+}

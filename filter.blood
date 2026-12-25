@@ -1,0 +1,522 @@
+namespace torchmaster
+
+// Entity spawn classification, `MobCategory` (all 8 MC 26.4.1 variants),
+// `SpawnReason` (all 19 MC 26.4.1 `EntitySpawnReason` variants), and
+// `EntityFilterList` matching upstream `EntityFilterList.java`,
+// `VanillaCompat.java`, and `TorchmasterEventHandler.java`.
+//
+// Hot-path lookups run in O(log N) over sorted `xxh64` hashes with
+// `@budget(max_heap_allocs: 0)`.
+
+/// Minecraft `26.4.1` `net.minecraft.world.entity.MobCategory` ordinals (verified via `javap`).
+@derive(Copy, Eq)
+pub enum MobCategory {
+    /// Hostile monsters (`ordinal = 0`, `isFriendly = false`, `isPersistent = false`).
+    Monster
+    /// Passive land creatures (`ordinal = 1`, `isFriendly = true`, `isPersistent = true`).
+    Creature
+    /// Ambient mobs such as bats (`ordinal = 2`, `isFriendly = true`, `isPersistent = false`).
+    Ambient
+    /// Axolotls (`ordinal = 3`, `isFriendly = true`, `isPersistent = false`).
+    Axolotls
+    /// Underground water creatures such as glow squid (`ordinal = 4`, `isFriendly = true`, `isPersistent = false`).
+    UndergroundWaterCreature
+    /// Water creatures such as squid and dolphins (`ordinal = 5`, `isFriendly = true`, `isPersistent = false`).
+    WaterCreature
+    /// Water ambient mobs such as fish (`ordinal = 6`, `isFriendly = true`, `isPersistent = false`).
+    WaterAmbient
+    /// Miscellaneous non-mob/special entities (`ordinal = 7`, `isFriendly = true`, `isPersistent = true`).
+    Misc
+}
+
+/// Converts a raw `26.4.1` `MobCategory` ordinal (`0..=7`) into `MobCategory`.
+@budget(max_heap_allocs: 0)
+pub fn mob_category_from_u8(ord: u8) -> Option<MobCategory> {
+    if ord == 0u8 { return .Some(.Monster) }
+    if ord == 1u8 { return .Some(.Creature) }
+    if ord == 2u8 { return .Some(.Ambient) }
+    if ord == 3u8 { return .Some(.Axolotls) }
+    if ord == 4u8 { return .Some(.UndergroundWaterCreature) }
+    if ord == 5u8 { return .Some(.WaterCreature) }
+    if ord == 6u8 { return .Some(.WaterAmbient) }
+    if ord == 7u8 { return .Some(.Misc) }
+    .None
+}
+
+/// Returns `MobCategory.isFriendly()` matching Minecraft `26.4.1`.
+@budget(max_heap_allocs: 0)
+pub fn mob_category_is_friendly(cat: MobCategory) -> bool {
+    match cat {
+        .Monster => false,
+        _ => true,
+    }
+}
+
+/// Returns `true` when upstream `VanillaCompat.registerTorchEntities` includes `cat` (`!cat.isFriendly()`).
+@budget(max_heap_allocs: 0)
+pub fn mega_torch_default_blocks_category(cat: MobCategory) -> bool {
+    !mob_category_is_friendly(cat)
+}
+
+/// Returns `true` when upstream `VanillaCompat.registerDreadLampEntities` includes `cat` (`cat != MISC && cat.isFriendly()`).
+@budget(max_heap_allocs: 0)
+pub fn dread_lamp_default_blocks_category(cat: MobCategory) -> bool {
+    cat != .Misc && mob_category_is_friendly(cat)
+}
+
+/// Minecraft `26.4.1` `net.minecraft.world.entity.EntitySpawnReason` ordinals (verified via `javap`).
+@derive(Copy, Eq)
+pub enum SpawnReason {
+    /// `NATURAL` (0).
+    Natural
+    /// `CHUNK_GENERATION` (1).
+    ChunkGeneration
+    /// `SPAWNER` (2).
+    Spawner
+    /// `STRUCTURE` (3).
+    Structure
+    /// `BREEDING` (4).
+    Breeding
+    /// `MOB_SUMMONED` (5).
+    MobSummoned
+    /// `JOCKEY` (6).
+    Jockey
+    /// `EVENT` (7).
+    Event
+    /// `CONVERSION` (8).
+    Conversion
+    /// `REINFORCEMENT` (9).
+    Reinforcement
+    /// `TRIGGERED` (10).
+    Triggered
+    /// `BUCKET` (11).
+    Bucket
+    /// `SPAWN_ITEM_USE` (12, formerly `SPAWN_EGG`).
+    SpawnItemUse
+    /// `COMMAND` (13).
+    Command
+    /// `DISPENSER` (14).
+    Dispenser
+    /// `PATROL` (15).
+    Patrol
+    /// `TRIAL_SPAWNER` (16).
+    TrialSpawner
+    /// `LOAD` (17).
+    Load
+    /// `DIMENSION_TRAVEL` (18).
+    DimensionTravel
+}
+
+/// Converts a raw `26.4.1` `EntitySpawnReason` ordinal (`0..=18`) into `SpawnReason`.
+@budget(max_heap_allocs: 0)
+pub fn spawn_reason_from_u8(ord: u8) -> Option<SpawnReason> {
+    if ord == 0u8 { return .Some(.Natural) }
+    if ord == 1u8 { return .Some(.ChunkGeneration) }
+    if ord == 2u8 { return .Some(.Spawner) }
+    if ord == 3u8 { return .Some(.Structure) }
+    if ord == 4u8 { return .Some(.Breeding) }
+    if ord == 5u8 { return .Some(.MobSummoned) }
+    if ord == 6u8 { return .Some(.Jockey) }
+    if ord == 7u8 { return .Some(.Event) }
+    if ord == 8u8 { return .Some(.Conversion) }
+    if ord == 9u8 { return .Some(.Reinforcement) }
+    if ord == 10u8 { return .Some(.Triggered) }
+    if ord == 11u8 { return .Some(.Bucket) }
+    if ord == 12u8 { return .Some(.SpawnItemUse) }
+    if ord == 13u8 { return .Some(.Command) }
+    if ord == 14u8 { return .Some(.Dispenser) }
+    if ord == 15u8 { return .Some(.Patrol) }
+    if ord == 16u8 { return .Some(.TrialSpawner) }
+    if ord == 17u8 { return .Some(.Load) }
+    if ord == 18u8 { return .Some(.DimensionTravel) }
+    .None
+}
+
+/// Returns `true` when `reason` is intentional / player-triggered and never blocked by Torchmaster
+/// (matches upstream `TorchmasterEventHandler.isIntentionalSpawn` / `isPlayerTriggered`).
+@budget(max_heap_allocs: 0)
+pub fn is_intentional_spawn(reason: SpawnReason) -> bool {
+    match reason {
+        .Breeding => true,
+        .Dispenser => true,
+        .Bucket => true,
+        .Conversion => true,
+        .SpawnItemUse => true,
+        .Triggered => true,
+        .Command => true,
+        .Event => true,
+        .TrialSpawner => true,
+        .Load => true,
+        .DimensionTravel => true,
+        .Natural => false,
+        .ChunkGeneration => false,
+        .Patrol => false,
+        .Spawner => false,
+        .Structure => false,
+        .MobSummoned => false,
+        .Reinforcement => false,
+        .Jockey => false,
+    }
+}
+
+/// Returns `true` when `reason` counts as a natural spawn under `blockOnlyNaturalSpawns = true`
+/// (matches upstream `TorchmasterEventHandler.isNaturalSpawn`).
+@budget(max_heap_allocs: 0)
+pub fn is_natural_spawn(reason: SpawnReason) -> bool {
+    match reason {
+        .Natural => true,
+        .ChunkGeneration => true,
+        .Patrol => true,
+        _ => false,
+    }
+}
+
+/// Sub-event kind for the composable `HOOK_ENTITY_SPAWN` evaluator.
+@derive(Copy, Eq)
+pub enum SpawnCheckKind {
+    /// Standard `Mob.checkSpawnRules` / `SpawnPlacements.checkSpawnRules` check.
+    Check
+    /// `PhantomSpawner` insomnia spawn check (evaluated at the target player's position).
+    Phantom
+    /// `PatrolSpawner.spawnPatrolMember` check (evaluated at `pos.getBottomCenter()`).
+    Patrol
+    /// `VillageSiege.tryToSetupSiege` check (evaluated at `attemptedSpawnPos`).
+    VillageSiege
+}
+
+/// Prior spawn-event decision from earlier mods in dispatch order.
+@derive(Copy, Eq)
+pub enum SpawnPriorResult {
+    /// No earlier mod forced an allow or deny.
+    Default
+    /// An earlier mod explicitly allowed the spawn (respected unless `aggressiveSpawnChecks` is `true`).
+    Allow
+    /// An earlier mod already denied the spawn.
+    Deny
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_filter_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+}
+
+/// Validates an override token against upstream `EntityFilterList.FILTER_PATTERN`:
+/// `[+-][a-z0-9_-]+:[a-z0-9_-]+` (minimum length 4, e.g. `"+a:b"`).
+@budget(max_heap_allocs: 0)
+pub fn is_valid_filter_string(s: str) -> bool {
+    let n: u64 = s.len()
+    if n < 4u64 || n > MAX_OVERRIDE_ENTRY_BYTES {
+        return false
+    }
+    let p: u8 = s.byte(0u64)
+    if p != '+' && p != '-' {
+        return false
+    }
+    let i: u64 = 1u64
+    let ns_len: u64 = 0u64
+    while i < n && s.byte(i) != ':' {
+        if !is_filter_ident_byte(s.byte(i)) {
+            return false
+        }
+        ns_len += 1u64
+        i += 1u64
+    }
+    if ns_len == 0u64 || i >= n || s.byte(i) != ':' {
+        return false
+    }
+    i += 1u64
+    let path_len: u64 = 0u64
+    while i < n {
+        if !is_filter_ident_byte(s.byte(i)) {
+            return false
+        }
+        path_len += 1u64
+        i += 1u64
+    }
+    path_len > 0u64
+}
+
+/// Zero-allocation binary search on a sorted slice of `u64` hashes.
+@budget(max_heap_allocs: 0)
+pub fn sorted_u64_contains(xs: [u64], needle: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = xs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let v: u64 = xs[mid]
+        if v == needle {
+            return true
+        }
+        if v < needle {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+priv fn sorted_u64_insert(mut xs: Vec<u64>, val: u64) -> bool {
+    if sorted_u64_contains(xs.view_of(), val) {
+        return false
+    }
+    xs.push(val)
+    let i: u64 = xs.len() - 1u64
+    while i > 0u64 && xs[i - 1u64] > xs[i] {
+        let tmp: u64 = xs[i - 1u64]
+        xs[i - 1u64] = xs[i]
+        xs[i] = tmp
+        i -= 1u64
+    }
+    true
+}
+
+priv fn sorted_u64_remove(mut xs: Vec<u64>, val: u64) -> bool {
+    let n: u64 = xs.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    let found: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let v: u64 = xs[mid]
+        if v == val {
+            found = mid
+            break
+        }
+        if v < val {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if found >= n {
+        return false
+    }
+    let i: u64 = found
+    while i + 1u64 < n {
+        xs[i] = xs[i + 1u64]
+        i += 1u64
+    }
+    let _popped: u64 = try { xs.pop()? } catch { NotFound { .. } => 0u64 }
+    true
+}
+
+/// Summary counters returned by `EntityFilterList.apply_overrides`.
+@derive(Copy, Eq)
+pub struct OverrideStats {
+    /// Number of entities added via `+ns:path`.
+    pub added: u32
+    /// Number of entities removed via `-ns:path`.
+    pub removed: u32
+    /// Number of malformed override strings skipped.
+    pub invalid: u32
+    /// Number of `+ns:path` entries skipped because the entity was absent from the registry.
+    pub unknown_entity: u32
+}
+
+/// Entity block list matching upstream `EntityFilterList`, backed by sorted `xxh64` hashes
+/// for zero-allocation O(log N) spawn checks plus explicit add/remove override sets for
+/// category-driven evaluation when `HOOK_ENTITY_SPAWN` provides `MobCategory`.
+pub struct EntityFilterList {
+    /// Logical filter list identifier (e.g. `"torchmaster:entity_filter/mega_torch"`).
+    pub id: str
+    /// Sorted `xxh64` hashes of every explicitly registered blocked entity ID.
+    pub hashes: Vec<u64>
+    /// Human-readable `"ns:path"` identifiers corresponding to `hashes` (for `/torchmaster entitydump`).
+    pub names: Vec<str>
+    /// Sorted `xxh64` hashes explicitly added by `+ns:path` overrides.
+    pub force_add: Vec<u64>
+    /// Sorted `xxh64` hashes explicitly removed by `-ns:path` overrides.
+    pub force_remove: Vec<u64>
+    /// True once populated from the host's `EntityType` category table (`TM-GAP-02`).
+    pub categories_populated: bool
+}
+
+/// Creates an empty `EntityFilterList` with logical identifier `id`.
+pub fn EntityFilterList.new(id: str) -> EntityFilterList {
+    EntityFilterList {
+        id: id.clone()
+        hashes: Vec.new<u64>()
+        names: Vec.new<str>()
+        force_add: Vec.new<u64>()
+        force_remove: Vec.new<u64>()
+        categories_populated: false
+    }
+}
+
+/// Clears all registered entities and override sets, preserving buffer capacity.
+pub fn EntityFilterList.clear(mut f: EntityFilterList) {
+    f.hashes.clear()
+    f.names.clear()
+    f.force_add.clear()
+    f.force_remove.clear()
+    f.categories_populated = false
+}
+
+/// Returns `true` when `entity_hash` is in the materialized block list (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn EntityFilterList.contains_hash(f: EntityFilterList, entity_hash: u64) -> bool {
+    sorted_u64_contains(f.hashes.view_of(), entity_hash)
+}
+
+/// Evaluates whether `entity_hash` with `category` is blocked, preferring the materialized
+/// list when `categories_populated` is `true`, and otherwise combining `default_blocked`
+/// with the explicit `force_add` / `force_remove` overrides (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn EntityFilterList.matches_spawn(
+    f: EntityFilterList,
+    entity_hash: u64,
+    default_blocked: bool,
+) -> bool {
+    if f.categories_populated {
+        return sorted_u64_contains(f.hashes.view_of(), entity_hash)
+    }
+    if sorted_u64_contains(f.force_remove.view_of(), entity_hash) {
+        return false
+    }
+    if sorted_u64_contains(f.force_add.view_of(), entity_hash) {
+        return true
+    }
+    default_blocked
+}
+
+/// Registers an entity identifier `"ns:path"` into the block list (idempotent).
+pub fn EntityFilterList.register_entity(mut f: EntityFilterList, entity_id: str) -> bool {
+    let h: u64 = content.id_hash_full(entity_id)
+    if !sorted_u64_insert(mut f.hashes, h) {
+        return false
+    }
+    f.names.push(entity_id.clone())
+    true
+}
+
+/// Removes an entity identifier `"ns:path"` from the block list; returns `true` if present.
+pub fn EntityFilterList.remove_entity(mut f: EntityFilterList, entity_id: str) -> bool {
+    let h: u64 = content.id_hash_full(entity_id)
+    if !sorted_u64_remove(mut f.hashes, h) {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = f.names.len()
+    while i < n {
+        if f.names[i] == entity_id {
+            let last_idx: u64 = n - 1u64
+            if i < last_idx {
+                let last: str = f.names[last_idx].clone()
+                f.names[i] = move last
+            }
+            let _p: str = try { f.names.pop()? } catch { NotFound { .. } => "" }
+            break
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Populates `f` from parallel slices of entity IDs and `MobCategory` values (matching `VanillaCompat`).
+pub fn populate_filter_from_categories(
+    mut f: EntityFilterList,
+    ids: [str],
+    cats: [MobCategory],
+    for_mega_torch: bool,
+) {
+    f.clear()
+    let n: u64 = if ids.len() < cats.len() { ids.len() } else { cats.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let keep: bool = if for_mega_torch {
+            mega_torch_default_blocks_category(cats[i])
+        } else {
+            dread_lamp_default_blocks_category(cats[i])
+        }
+        if keep {
+            let _: bool = f.register_entity(ids[i])
+        }
+        i += 1u64
+    }
+    f.categories_populated = true
+}
+
+/// Applies upstream `+ns:path` / `-ns:path` overrides in order.
+/// When `known_registry_hashes` is non-empty (sorted `xxh64` hashes from `Data.registry_ids("minecraft:entity_type")`),
+/// `+ns:path` entries missing from the registry are skipped and counted in `unknown_entity`,
+/// matching upstream `BuiltInRegistries.ENTITY_TYPE.containsKey(rl)`.
+pub fn EntityFilterList.apply_overrides(
+    mut f: EntityFilterList,
+    overrides: [str],
+    known_registry_hashes: [u64],
+    require_known: bool,
+) -> OverrideStats {
+    let stats: OverrideStats = OverrideStats {
+        added: 0u32
+        removed: 0u32
+        invalid: 0u32
+        unknown_entity: 0u32
+    }
+    let i: u64 = 0u64
+    while i < overrides.len() {
+        let entry: str = overrides[i]
+        if !is_valid_filter_string(entry) {
+            stats.invalid += 1u32
+            i += 1u64
+            continue
+        }
+        let prefix: u8 = entry.byte(0u64)
+        let rl: str = entry[1u64..entry.len()].clone()
+        let h: u64 = content.id_hash_full(rl)
+        if prefix == '+' {
+            if require_known && !sorted_u64_contains(known_registry_hashes, h) {
+                stats.unknown_entity += 1u32
+                i += 1u64
+                continue
+            }
+            let _: bool = sorted_u64_remove(mut f.force_remove, h)
+            let _: bool = sorted_u64_insert(mut f.force_add, h)
+            if f.register_entity(rl) {
+                stats.added += 1u32
+            }
+        } else if prefix == '-' {
+            let _: bool = sorted_u64_remove(mut f.force_add, h)
+            let _: bool = sorted_u64_insert(mut f.force_remove, h)
+            if f.remove_entity(rl) {
+                stats.removed += 1u32
+            }
+        }
+        i += 1u64
+    }
+    stats
+}
+
+/// Parses newline-delimited `"ns:path\n"` bytes returned by `Data.registry_ids("minecraft:entity_type")`
+/// into `(names, sorted_hashes)`.
+pub fn parse_registry_id_lines(raw: [u8], max_entries: u64) -> (Vec<str>, Vec<u64>) {
+    let names: Vec<str> = Vec.new<str>()
+    let hashes: Vec<u64> = Vec.new<u64>()
+    let n: u64 = raw.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n && names.len() < max_entries {
+        if i == n || raw[i] == '\n' {
+            let end: u64 = if i > start && raw[i - 1u64] == '\r' { i - 1u64 } else { i }
+            if end > start && (end - start) <= 256u64 {
+                let s_opt: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(raw[start..end])?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                if s_opt is .Some(s) && !s.is_empty() {
+                    let h: u64 = content.id_hash_full(s)
+                    hashes.push(h)
+                    names.push(move s)
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    hashes.sort()
+    (move names, move hashes)
+}

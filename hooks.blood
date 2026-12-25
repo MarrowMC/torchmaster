@@ -1,0 +1,1817 @@
+namespace torchmaster
+
+// Marrow SDK v3 lifecycle, gameplay, networking, command, UI, and 3D render hooks
+// for `torchmaster` (unofficial Marrow port of Xalcon/TorchMaster, MIT).
+//
+// Live state is boxed behind an 8-byte `std.Box<LiveState>` inside `marrow.StateLease`
+// so hook stack frames stay well under the Windows JVM render thread's 1 MiB stack.
+// All server mutations are server-authoritative and fail closed.
+
+/// Per-player server-side `NetC2s` rate-limit bucket (max 16 packets per 20-tick window).
+@derive(Copy, Eq)
+pub struct RateBucket {
+    /// Player entity ID.
+    pub player_id: u32
+    /// Window start server tick.
+    pub window_tick: u64
+    /// Packets accepted in the current window.
+    pub count: u16
+}
+
+/// Per-player server-side open screen tracking entry (session-only, never persisted).
+@derive(Copy, Eq)
+pub struct OpenSession {
+    /// Player entity ID.
+    pub player_id: u32
+    /// Open screen kind.
+    pub kind: ScreenKind
+    /// Target block dimension.
+    pub dim: i32
+    /// Target block X coordinate.
+    pub x: i32
+    /// Target block Y coordinate.
+    pub y: i32
+    /// Target block Z coordinate.
+    pub z: i32
+}
+
+/// Last server-emitted command/player feedback record (for tests and diagnostics while
+/// Pillar D `WorldWrite.send_player_message` is pending).
+@derive(Eq)
+pub struct NoticeRecord {
+    /// Target player entity ID (`0` for console/command block).
+    pub player_id: u32
+    /// Translation key or diagnostic code.
+    pub key: str
+    /// Plain-text fallback message.
+    pub text: str
+}
+
+/// Complete runtime state of `torchmaster` (always heap-allocated behind `std.Box<LiveState>`).
+pub struct LiveState {
+    /// Precomputed canonical `xxh64` hashes.
+    pub hashes: KnownHashes
+    /// Active validated configuration.
+    pub cfg: TmConfig
+    /// Cached global `BlockState` IDs and `MCNT` `def_id`s.
+    pub states: BlockStateCache
+    /// Server-authoritative per-dimension SoA of Mega Torches and Dread Lamps.
+    pub lights: BlockingLightSoa
+    /// Server-authoritative store of Feral Flare Lanterns and their owned `invisible_light`s.
+    pub lanterns: LanternStore
+    /// Registered entity-type names read from `Data.registry_ids("minecraft:entity_type")`.
+    pub known_entity_names: Vec<str>
+    /// Sorted `xxh64` hashes of `known_entity_names` for override validation.
+    pub known_entity_hashes: Vec<u64>
+    /// Mega Torch entity block list (`torchmaster:entity_filter/mega_torch`).
+    pub mega_filter: EntityFilterList
+    /// Dread Lamp entity block list (`torchmaster:entity_filter/dread_lamp`).
+    pub dread_filter: EntityFilterList
+    /// Session-only client-side 3D volume overlay entries (never persisted).
+    pub overlays: VolumeOverlayStore
+    /// Reusable client-side GPU handle and vertex/segment buffers.
+    pub render: VolumeRenderCache
+    /// Session-only client UI state (never persisted).
+    pub ui: ClientUiState
+    /// True once this client has received an `S2cPacket` from a remote server.
+    pub client_has_remote_sync: bool
+    /// Session-only server-side open screen sessions.
+    pub sessions: Vec<OpenSession>
+    /// Session-only `NetC2s` rate-limit buckets.
+    pub rate_limits: Vec<RateBucket>
+    /// Deterministic PRNG state seeded from `Core.rng_seed()`.
+    pub rng: u64
+    /// True when `lights` or `lanterns` has unsaved changes.
+    pub dirty: bool
+    /// Last command/player notice recorded (for diagnostics and unit tests).
+    pub last_notice: NoticeRecord
+    /// Total `invisible_light` blocks cleared by the most recent Frozen Pearl use.
+    pub last_pearl_cleared: u32
+    /// Total `torchdump` executions in this session.
+    pub torch_dump_count: u32
+    /// Total `entitydump` executions in this session.
+    pub entity_dump_count: u32
+}
+
+/// Creates a fresh default `LiveState`.
+pub fn LiveState.new() -> LiveState {
+    LiveState {
+        hashes: KnownHashes.compute()
+        cfg: TmConfig.defaults()
+        states: BlockStateCache.empty()
+        lights: BlockingLightSoa.new()
+        lanterns: LanternStore.new()
+        known_entity_names: Vec.new<str>()
+        known_entity_hashes: Vec.new<u64>()
+        mega_filter: EntityFilterList.new("torchmaster:entity_filter/mega_torch")
+        dread_filter: EntityFilterList.new("torchmaster:entity_filter/dread_lamp")
+        overlays: VolumeOverlayStore.new()
+        render: VolumeRenderCache.new()
+        ui: ClientUiState.new()
+        client_has_remote_sync: false
+        sessions: Vec.new<OpenSession>()
+        rate_limits: Vec.new<RateBucket>()
+        rng: 0x544F_5243_484D_5354u64
+        dirty: false
+        last_notice: NoticeRecord { player_id: 0u32, key: "", text: "" }
+        last_pearl_cleared: 0u32
+        torch_dump_count: 0u32
+        entity_dump_count: 0u32
+    }
+}
+
+priv const C2S_RATE_WINDOW_TICKS: u64 = 20u64
+priv const C2S_RATE_MAX_PKTS: u16 = 16u16
+priv const MAX_RATE_BUCKETS: u64 = 512u64
+priv const MAX_OPEN_SESSIONS: u64 = 512u64
+priv const NET_RECV_PER_HOOK: u64 = 32u64
+priv const MAX_REGISTRY_BYTES: u64 = 512u64 * 1024u64
+priv const MAX_REGISTRY_ENTITIES: u64 = 16_384u64
+priv const BLOCK_UNLOADED_ID: u32 = 0xFFFF_FFFFu32
+priv const MAX_PLAYERS_SYNC: u64 = 128u64
+
+@derive(Copy, Eq)
+priv enum TmBlockKind {
+    MegaTorch
+    DreadLamp
+    FeralLantern
+    InvisibleLight
+}
+
+priv fn claim_state() -> Option<marrow.StateLease<std.Box<LiveState>>> needs { marrow.Core } {
+    marrow.state_claim<std.Box<LiveState>>(|| std.Box.new<LiveState>(LiveState.new()))
+}
+
+priv fn release_state(move lease: marrow.StateLease<std.Box<LiveState>>) {
+    marrow.state_release<std.Box<LiveState>>(move lease)
+}
+
+// ---------------------------------------------------------------------------
+// Block-state & entity-registry resolution
+// ---------------------------------------------------------------------------
+
+priv fn refresh_def_ids(mut st: LiveState) needs { marrow.Data } {
+    let tbl: u8 = content.TBL_BLOCK.to_u8()
+    if st.states.def_megatorch == DEF_ID_NONE {
+        if marrow.Data.find_def_id(tbl, st.hashes.megatorch) is .Some(id) {
+            st.states.def_megatorch = id
+        }
+    }
+    if st.states.def_dreadlamp == DEF_ID_NONE {
+        if marrow.Data.find_def_id(tbl, st.hashes.dreadlamp) is .Some(id) {
+            st.states.def_dreadlamp = id
+        }
+    }
+    if st.states.def_lantern == DEF_ID_NONE {
+        if marrow.Data.find_def_id(tbl, st.hashes.feral_flare_lantern) is .Some(id) {
+            st.states.def_lantern = id
+        }
+    }
+    if st.states.def_invisible_light == DEF_ID_NONE {
+        if marrow.Data.find_def_id(tbl, st.hashes.invisible_light) is .Some(id) {
+            st.states.def_invisible_light = id
+        }
+    }
+}
+
+priv fn lookup_state_or(a: str, b: str) -> u32 needs { marrow.WorldRead } {
+    if marrow.WorldRead.block_state_id(a) is .Some(id) && id != 0u32 {
+        return id
+    }
+    if !b.is_empty() {
+        if marrow.WorldRead.block_state_id(b) is .Some(id2) && id2 != 0u32 {
+            return id2
+        }
+    }
+    0u32
+}
+
+priv fn ensure_block_states(mut st: LiveState) needs { marrow.WorldRead, marrow.Data } {
+    if st.states.resolved {
+        return
+    }
+    refresh_def_ids(mut st)
+    st.states.st_megatorch[0u64] = lookup_state_or("torchmaster:megatorch[waterlogged=false]", ID_MEGATORCH)
+    st.states.st_megatorch[1u64] = lookup_state_or("torchmaster:megatorch[waterlogged=true]", "")
+    st.states.st_dreadlamp[0u64] = lookup_state_or("torchmaster:dreadlamp[waterlogged=false]", ID_DREADLAMP)
+    st.states.st_dreadlamp[1u64] = lookup_state_or("torchmaster:dreadlamp[waterlogged=true]", "")
+    st.states.st_lantern[0u64] = lookup_state_or("torchmaster:feral_flare_lantern[facing=down]", "")
+    st.states.st_lantern[1u64] = lookup_state_or("torchmaster:feral_flare_lantern[facing=up]", "")
+    st.states.st_lantern[2u64] = lookup_state_or("torchmaster:feral_flare_lantern[facing=north]", ID_FERAL_FLARE_LANTERN)
+    st.states.st_lantern[3u64] = lookup_state_or("torchmaster:feral_flare_lantern[facing=south]", "")
+    st.states.st_lantern[4u64] = lookup_state_or("torchmaster:feral_flare_lantern[facing=west]", "")
+    st.states.st_lantern[5u64] = lookup_state_or("torchmaster:feral_flare_lantern[facing=east]", "")
+    st.states.st_invisible_light = lookup_state_or(ID_INVISIBLE_LIGHT, "")
+
+    if st.states.st_megatorch[0u64] != 0u32
+        && st.states.st_dreadlamp[0u64] != 0u32
+        && st.states.st_lantern[2u64] != 0u32
+        && st.states.st_invisible_light != 0u32
+    {
+        st.states.resolved = true
+    }
+}
+
+priv fn classify_block_hash(h: KnownHashes, bh: u64) -> Option<TmBlockKind> {
+    if bh == 0u64 { return .None }
+    if bh == h.megatorch { return .Some(.MegaTorch) }
+    if bh == h.dreadlamp { return .Some(.DreadLamp) }
+    if bh == h.feral_flare_lantern { return .Some(.FeralLantern) }
+    if bh == h.invisible_light { return .Some(.InvisibleLight) }
+    .None
+}
+
+priv fn classify_state_id(c: BlockStateCache, sid: u32) -> Option<TmBlockKind> {
+    if sid == 0u32 || sid == BLOCK_UNLOADED_ID { return .None }
+    if c.is_megatorch(sid) { return .Some(.MegaTorch) }
+    if c.is_dreadlamp(sid) { return .Some(.DreadLamp) }
+    if c.is_lantern(sid) { return .Some(.FeralLantern) }
+    if c.is_invisible_light(sid) { return .Some(.InvisibleLight) }
+    .None
+}
+
+priv fn classify_state_name(sid: u32) -> Option<TmBlockKind> needs { marrow.WorldRead } {
+    if sid == 0u32 || sid == BLOCK_UNLOADED_ID { return .None }
+    let buf: [u8; 128] = [0u8; 128]
+    let n: i64 = marrow.WorldRead.block_state_name(sid, mut buf)
+    if n <= 0i64 || n > 128i64 { return .None }
+    let s_opt: Option<str> = try { .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?) } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(s) = s_opt else { return .None }
+    if s == ID_MEGATORCH || s.starts_with("torchmaster:megatorch[") { return .Some(.MegaTorch) }
+    if s == ID_DREADLAMP || s.starts_with("torchmaster:dreadlamp[") { return .Some(.DreadLamp) }
+    if s == ID_FERAL_FLARE_LANTERN || s.starts_with("torchmaster:feral_flare_lantern[") { return .Some(.FeralLantern) }
+    if s == ID_INVISIBLE_LIGHT || s.starts_with("torchmaster:invisible_light[") { return .Some(.InvisibleLight) }
+    .None
+}
+
+priv fn resolve_event_block(st: LiveState, ev: marrow.EventContext, allow_world_peek: bool) -> Option<TmBlockKind> needs { marrow.WorldRead } {
+    if classify_block_hash(st.hashes, ev.block_hash) is .Some(k) {
+        return .Some(k)
+    }
+    if ev.block_hash != 0u64 {
+        // Explicit non-Torchmaster block hash: skip state lookup.
+        return .None
+    }
+    if classify_state_id(st.states, ev.block_state_id) is .Some(k2) {
+        return .Some(k2)
+    }
+    if classify_state_name(ev.block_state_id) is .Some(k3) {
+        return .Some(k3)
+    }
+    if allow_world_peek {
+        let ws: u32 = marrow.WorldRead.get_block(ev.dim, ev.x, ev.y, ev.z)
+        if classify_state_id(st.states, ws) is .Some(k4) {
+            return .Some(k4)
+        }
+        if classify_state_name(ws) is .Some(k5) {
+            return .Some(k5)
+        }
+    }
+    .None
+}
+
+priv fn reload_entity_filters(mut st: LiveState) needs { marrow.Core, marrow.Data } {
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.registry_ids(st.hashes.registry_entity_type, mut empty)
+    st.known_entity_names.clear()
+    st.known_entity_hashes.clear()
+    if total > 0i64 && total.to_u64() <= MAX_REGISTRY_BYTES {
+        let sz: u64 = total.to_u64()
+        let buf: Vec<u8> = Vec.with_capacity<u8>(sz)
+        let k: u64 = 0u64
+        while k < sz {
+            buf.push(0u8)
+            k += 1u64
+        }
+        let got: i64 = marrow.Data.registry_ids(st.hashes.registry_entity_type, mut buf.view_of_mut())
+        if got > 0i64 && got.to_u64() <= sz {
+            let (names, hashes): (Vec<str>, Vec<u64>) = parse_registry_id_lines(buf[0u64..got.to_u64()], MAX_REGISTRY_ENTITIES)
+            st.known_entity_names = move names
+            st.known_entity_hashes = move hashes
+        }
+    }
+
+    st.mega_filter.clear()
+    st.dread_filter.clear()
+    // Note: automatic population of `mega_filter` / `dread_filter` by `EntityType.getCategory()`
+    // awaits `TM-GAP-02` (`Data.entity_type_categories` / `Data.entity_type_meta`).
+    // Explicit `+`/`-` overrides are validated against `Data.registry_ids("minecraft:entity_type")`
+    // right now and also stored in `force_add`/`force_remove` for category-based `matches_spawn`.
+    let require_known: bool = !st.known_entity_hashes.is_empty()
+    let known_h: Vec<u64> = std.mem.replace<Vec<u64>>(mut st.known_entity_hashes, Vec.new<u64>())
+    let mt_ov: Vec<str> = std.mem.replace<Vec<str>>(mut st.cfg.mega_torch_overrides, Vec.new<str>())
+    let dl_ov: Vec<str> = std.mem.replace<Vec<str>>(mut st.cfg.dread_lamp_overrides, Vec.new<str>())
+
+    let mt_stats: OverrideStats = st.mega_filter.apply_overrides(mt_ov.view_of(), known_h.view_of(), require_known)
+    let dl_stats: OverrideStats = st.dread_filter.apply_overrides(dl_ov.view_of(), known_h.view_of(), require_known)
+
+    st.known_entity_hashes = move known_h
+    st.cfg.mega_torch_overrides = move mt_ov
+    st.cfg.dread_lamp_overrides = move dl_ov
+
+    if mt_stats.invalid > 0u32 || mt_stats.unknown_entity > 0u32 {
+        marrow.Core.log(
+            .Warn,
+            "[torchmaster:entity_filter/mega_torch] skipped invalid=${mt_stats.invalid} unknown=${mt_stats.unknown_entity} overrides",
+        )
+    }
+    if dl_stats.invalid > 0u32 || dl_stats.unknown_entity > 0u32 {
+        marrow.Core.log(
+            .Warn,
+            "[torchmaster:entity_filter/dread_lamp] skipped invalid=${dl_stats.invalid} unknown=${dl_stats.unknown_entity} overrides",
+        )
+    }
+}
+
+priv fn dim_bounds(dim: i32) -> (i32, i32) needs { marrow.WorldRead } {
+    if marrow.WorldRead.world_info(dim) is .Some(wi) {
+        if wi.height > 0i32 && wi.height <= 4096i32 {
+            let max_y: i32 = wi.min_y + wi.height - 1i32
+            return (wi.min_y, max_y)
+        }
+    }
+    // Standard Overworld fallback when `world_info` is unset (e.g. minimal SimHost).
+    (-64i32, 319i32)
+}
+
+priv fn resolve_dim_name(dim: i32) -> str needs { marrow.WorldRead } {
+    let buf: [u8; 128] = [0u8; 128]
+    let n: i64 = marrow.WorldRead.dimension_name(dim, mut buf)
+    if n > 0i64 && n <= 128i64 {
+        let s_opt: Option<str> = try { .Some(std.text.from_utf8_slice(buf[0u64..n.to_u64()])?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        if s_opt is .Some(s) && !s.is_empty() {
+            return s
+        }
+    }
+    if dim == 0i32 { return "minecraft:overworld" }
+    if dim == -1i32 { return "minecraft:the_nether" }
+    if dim == 1i32 { return "minecraft:the_end" }
+    "dim:${dim}"
+}
+
+// ---------------------------------------------------------------------------
+// Networking, sessions, and rate limiting
+// ---------------------------------------------------------------------------
+
+priv fn send_c2s(ch: u64, pkt: C2sPacket) needs { marrow.Net } {
+    let raw: Vec<u8> = encode_c2s(pkt)
+    let _: bool = marrow.Net.send_server(ch, raw.view_of())
+}
+
+priv fn send_s2c(ch: u64, player_id: u32, pkt: S2cPacket) needs { marrow.Net } {
+    if player_id == 0u32 {
+        return
+    }
+    let raw: Vec<u8> = encode_s2c(pkt)
+    let _: bool = marrow.Net.send_player(player_id, ch, raw.view_of())
+}
+
+priv fn broadcast_s2c_all(ch: u64, pkt: S2cPacket) needs { marrow.WorldRead, marrow.Net } {
+    let pids: [u32; 128] = [0u32; 128]
+    let n: u32 = marrow.WorldRead.player_list(mut pids)
+    let cnt: u64 = if n.to_u64() > MAX_PLAYERS_SYNC { MAX_PLAYERS_SYNC } else { n.to_u64() }
+    if cnt == 0u64 {
+        return
+    }
+    let raw: Vec<u8> = encode_s2c(pkt)
+    let i: u64 = 0u64
+    while i < cnt {
+        if pids[i] != 0u32 {
+            let _: bool = marrow.Net.send_player(pids[i], ch, raw.view_of())
+        }
+        i += 1u64
+    }
+}
+
+priv fn check_rate_limit(mut st: LiveState, player_id: u32, tick: u64) -> bool {
+    let i: u64 = 0u64
+    while i < st.rate_limits.len() {
+        if st.rate_limits[i].player_id == player_id {
+            if tick < st.rate_limits[i].window_tick
+                || tick - st.rate_limits[i].window_tick >= C2S_RATE_WINDOW_TICKS
+            {
+                st.rate_limits[i].window_tick = tick
+                st.rate_limits[i].count = 1u16
+                return true
+            }
+            if st.rate_limits[i].count >= C2S_RATE_MAX_PKTS {
+                return false
+            }
+            st.rate_limits[i].count += 1u16
+            return true
+        }
+        i += 1u64
+    }
+    if st.rate_limits.len() >= MAX_RATE_BUCKETS {
+        // Evict oldest slot deterministically.
+        st.rate_limits[0u64] = RateBucket { player_id, window_tick: tick, count: 1u16 }
+        return true
+    }
+    st.rate_limits.push(RateBucket { player_id, window_tick: tick, count: 1u16 })
+    true
+}
+
+priv fn set_session(mut st: LiveState, player_id: u32, kind: ScreenKind, dim: i32, x: i32, y: i32, z: i32) {
+    let i: u64 = 0u64
+    while i < st.sessions.len() {
+        if st.sessions[i].player_id == player_id {
+            if kind == .None {
+                let last: u64 = st.sessions.len() - 1u64
+                if i < last {
+                    st.sessions[i] = st.sessions[last]
+                }
+                let _p: OpenSession = try { st.sessions.pop()? } catch {
+                    NotFound { .. } => OpenSession { player_id: 0u32, kind: .None, dim: 0i32, x: 0i32, y: 0i32, z: 0i32 },
+                }
+            } else {
+                st.sessions[i] = OpenSession { player_id, kind, dim, x, y, z }
+            }
+            return
+        }
+        i += 1u64
+    }
+    if kind != .None && st.sessions.len() < MAX_OPEN_SESSIONS {
+        st.sessions.push(OpenSession { player_id, kind, dim, x, y, z })
+    }
+}
+
+priv fn find_session(st: LiveState, player_id: u32) -> Option<OpenSession> {
+    let i: u64 = 0u64
+    while i < st.sessions.len() {
+        if st.sessions[i].player_id == player_id {
+            return .Some(st.sessions[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_player_valid_for_lantern(
+    st: LiveState,
+    player_id: u32,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool needs { marrow.WorldRead } {
+    if player_id == 0u32 {
+        return false
+    }
+    if marrow.WorldRead.player_vitals(player_id) is .Some(v) {
+        if !std.f32.is_finite(v.health) || v.health <= 0.0f32 {
+            return false
+        }
+        if v.game_mode == marrow.GAME_MODE_SPECTATOR {
+            return false
+        }
+    }
+    if marrow.WorldRead.player_dim(player_id) != dim {
+        return false
+    }
+    let p: marrow.Vec3d = marrow.WorldRead.player_pos(player_id)
+    if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) {
+        return false
+    }
+    let dx: f64 = p.x - (x.to_f64() + 0.5f64)
+    let dy: f64 = p.y - (y.to_f64() + 0.5f64)
+    let dz: f64 = p.z - (z.to_f64() + 0.5f64)
+    if dx * dx + dy * dy + dz * dz > LANTERN_REACH_SQ {
+        return false
+    }
+    if !marrow.WorldRead.is_loaded(dim, x >> 4i32, z >> 4i32) {
+        return false
+    }
+    if st.states.can_verify_lantern() {
+        let sid: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+        if !st.states.is_lantern(sid) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn apply_client_open_volume(mut st: LiveState, dim: i32, x: i32, y: i32, z: i32, kind: LightKind, range: i32) {
+    st.ui.screen = .Volume
+    st.ui.dim = dim
+    st.ui.x = x
+    st.ui.y = y
+    st.ui.z = z
+    st.ui.light_kind = kind
+    st.ui.range = if range < 0i32 { 0i32 } else { range }
+    st.ui.saw_host_screen = false
+    st.ui.open_grace_ticks = 20u8
+}
+
+priv fn apply_client_open_lantern(mut st: LiveState, dim: i32, x: i32, y: i32, z: i32, use_los: bool) {
+    st.ui.screen = .Lantern
+    st.ui.dim = dim
+    st.ui.x = x
+    st.ui.y = y
+    st.ui.z = z
+    st.ui.use_los = use_los
+    st.ui.saw_host_screen = false
+    st.ui.open_grace_ticks = 20u8
+}
+
+priv fn close_sessions_at(mut st: LiveState, dim: i32, x: i32, y: i32, z: i32) needs { marrow.WorldWrite, marrow.Net } {
+    let ch: u64 = st.hashes.ch_s2c
+    let i: u64 = 0u64
+    while i < st.sessions.len() {
+        let s: OpenSession = st.sessions[i]
+        if s.dim == dim && s.x == x && s.y == y && s.z == z {
+            let _: bool = marrow.WorldWrite.close_screen(s.player_id)
+            send_s2c(ch, s.player_id, .CloseScreen)
+            let last: u64 = st.sessions.len() - 1u64
+            if i < last {
+                st.sessions[i] = st.sessions[last]
+            }
+            let _p: OpenSession = try { st.sessions.pop()? } catch {
+                NotFound { .. } => s,
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    if !st.client_has_remote_sync
+        && st.ui.screen != .None
+        && st.ui.dim == dim && st.ui.x == x && st.ui.y == y && st.ui.z == z
+    {
+        ui_clear_screen(mut st.ui)
+    }
+}
+
+priv fn notify_sender(mut st: LiveState, player_id: u32, key: str, text: str) needs { marrow.Core } {
+    // Pillar D `WorldWrite.send_player_message` will deliver this directly to `player_id`'s chat.
+    // Never abuse `Admin.broadcast` or `Admin.exec_cmd`.
+    st.last_notice = NoticeRecord { player_id, key: key.clone(), text: text.clone() }
+    marrow.Core.log(.Info, "[torchmaster] ${text}")
+}
+
+// ---------------------------------------------------------------------------
+// Feral Flare Lantern & Frozen Pearl logic
+// ---------------------------------------------------------------------------
+
+priv fn remove_lantern_children_in_world(
+    lanterns: LanternStore,
+    exclude_idx: u64,
+    states: BlockStateCache,
+    dim: i32,
+    children: [BlockPos3],
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    let can_check: bool = states.can_verify_invisible_light()
+    let i: u64 = 0u64
+    while i < children.len() {
+        let p: BlockPos3 = children[i]
+        // Do not remove a light still owned by another Feral Flare Lantern.
+        if !lanterns.is_light_owned_by_other(exclude_idx, dim, p) {
+            if can_check {
+                let sid: u32 = marrow.WorldRead.get_block(dim, p.x, p.y, p.z)
+                if states.is_invisible_light(sid) {
+                    marrow.WorldWrite.set_block(dim, p.x, p.y, p.z, 0u32)
+                }
+            } else {
+                marrow.WorldWrite.set_block(dim, p.x, p.y, p.z, 0u32)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn destroy_lantern_at_index(mut st: LiveState, idx: u64) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    let .Some(removed) = st.lanterns.take_at(idx) else {
+        return
+    }
+    let states: BlockStateCache = st.states
+    // `removed` is already extracted, so `exclude_idx = std.u64.MAX` checks all remaining lanterns.
+    remove_lantern_children_in_world(st.lanterns, std.u64.MAX, states, removed.dim, removed.child_lights.view_of())
+    close_sessions_at(mut st, removed.dim, removed.x, removed.y, removed.z)
+    st.dirty = true
+    marrow.Save.mark_dirty()
+}
+
+priv fn set_lantern_use_los(mut st: LiveState, idx: u64, new_los: bool) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    if idx >= st.lanterns.items.len() {
+        return
+    }
+    let dim: i32 = st.lanterns.items[idx].dim
+    let lx: i32 = st.lanterns.items[idx].x
+    let ly: i32 = st.lanterns.items[idx].y
+    let lz: i32 = st.lanterns.items[idx].z
+    st.lanterns.items[idx].use_line_of_sight = new_los
+    st.lanterns.items[idx].placement_cooldown = LANTERN_LOS_COOLDOWN_TICKS
+    st.lanterns.items[idx].check_index = 0u32
+    let old_children: Vec<BlockPos3> = std.mem.replace<Vec<BlockPos3>>(
+        mut st.lanterns.items[idx].child_lights,
+        Vec.new<BlockPos3>(),
+    )
+    let states: BlockStateCache = st.states
+    remove_lantern_children_in_world(st.lanterns, idx, states, dim, old_children.view_of())
+    st.dirty = true
+    marrow.Save.mark_dirty()
+
+    // Sync updated LoS state to every player viewing this lantern.
+    let ch: u64 = st.hashes.ch_s2c
+    let pkt: S2cPacket = .SyncLanternLos { dim, x: lx, y: ly, z: lz, use_los: new_los }
+    let si: u64 = 0u64
+    while si < st.sessions.len() {
+        let s: OpenSession = st.sessions[si]
+        if s.kind == .Lantern && s.dim == dim && s.x == lx && s.y == ly && s.z == lz {
+            send_s2c(ch, s.player_id, pkt)
+        }
+        si += 1u64
+    }
+    if !st.client_has_remote_sync
+        && st.ui.screen == .Lantern
+        && st.ui.dim == dim && st.ui.x == lx && st.ui.y == ly && st.ui.z == lz
+    {
+        st.ui.use_los = new_los
+    }
+}
+
+/// Computes `Heightmap.Types.WORLD_SURFACE` (`highest_non_air_y + 1`, or `min_y` if empty)
+/// for a loaded column `(dim, x, z)`, skipping `torchmaster:invisible_light` (which is `.air()` upstream).
+priv fn query_world_surface_y(
+    states: BlockStateCache,
+    dim: i32,
+    x: i32,
+    z: i32,
+    min_y: i32,
+    max_y: i32,
+) -> i32 needs { marrow.WorldRead } {
+    let col: [u32; 256] = [0u32; 256]
+    let top: i32 = max_y
+    while top >= min_y {
+        let span: i32 = top - min_y + 1i32
+        let h: i32 = if span > 256i32 { 256i32 } else { span }
+        let base_y: i32 = top - h + 1i32
+        let got: u32 = marrow.WorldRead.get_blocks(dim, x, base_y, z, 1u32, h.to_u32(), 1u32, mut col)
+        if got == h.to_u32() {
+            let dy: i32 = h - 1i32
+            while dy >= 0i32 {
+                let sid: u32 = col[dy.to_u64()]
+                if sid != 0u32 && sid != BLOCK_UNLOADED_ID && !states.is_invisible_light(sid) {
+                    return base_y + dy + 1i32
+                }
+                dy -= 1i32
+            }
+        } else {
+            let y: i32 = top
+            while y >= base_y {
+                let sid: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+                if sid != 0u32 && sid != BLOCK_UNLOADED_ID && !states.is_invisible_light(sid) {
+                    return y + 1i32
+                }
+                y -= 1i32
+            }
+        }
+        top = base_y - 1i32
+    }
+    min_y
+}
+
+priv fn has_lantern_line_of_sight(
+    dim: i32,
+    tx: i32,
+    ty: i32,
+    tz: i32,
+    lx: i32,
+    ly: i32,
+    lz: i32,
+) -> bool needs { marrow.WorldRead } {
+    let sx: f64 = tx.to_f64() + 0.5f64
+    let sy: f64 = ty.to_f64() + 0.5f64
+    let sz: f64 = tz.to_f64() + 0.5f64
+    let dx: f64 = (lx.to_f64() + 0.5f64) - sx
+    let dy: f64 = (ly.to_f64() + 0.5f64) - sy
+    let dz: f64 = (lz.to_f64() + 0.5f64) - sz
+    let dist_sq: f64 = dx * dx + dy * dy + dz * dz
+    if !(dist_sq > 1.0e-9f64) {
+        return true
+    }
+    let dist: f64 = std.f64.sqrt(dist_sq)
+    let inv: f64 = 1.0f64 / dist
+    let origin: marrow.Vec3d = marrow.Vec3d { x: sx, y: sy, z: sz }
+    let dir: marrow.Vec3d = marrow.Vec3d { x: dx * inv, y: dy * inv, z: dz * inv }
+    let flags: u32 = marrow.RAYCAST_COLLISION | marrow.RAYCAST_HIT_FLUIDS
+    match marrow.WorldRead.raycast_shapes(dim, origin, dir, dist.to_f32(), flags) {
+        .None => true,
+        .Some(hit) => hit.x == lx && hit.y == ly && hit.z == lz,
+    }
+}
+
+priv fn tick_one_lantern(
+    mut l: FeralLantern,
+    mut rng: u64,
+    states: BlockStateCache,
+    radius: i32,
+    tick_rate: i32,
+    min_light: i32,
+    hardcap: i32,
+    can_add_global: bool,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !marrow.WorldRead.is_loaded(l.dim, l.x >> 4i32, l.z >> 4i32) {
+        return false
+    }
+    let changed: bool = false
+
+    // 1. Gradually monitor one tracked child light per tick (matches upstream checkNextChildLight).
+    if l.child_lights.is_empty() {
+        l.check_index = 0u32
+    } else if states.can_verify_invisible_light() {
+        let ci: u64 = l.check_index.to_u64()
+        let idx: u64 = if ci >= l.child_lights.len() { 0u64 } else { ci }
+        let p: BlockPos3 = l.child_lights[idx]
+        if marrow.WorldRead.is_loaded(l.dim, p.x >> 4i32, p.z >> 4i32) {
+            let sid: u32 = marrow.WorldRead.get_block(l.dim, p.x, p.y, p.z)
+            if sid != BLOCK_UNLOADED_ID && !states.is_invisible_light(sid) {
+                l.remove_child_at(idx)
+                changed = true
+            } else {
+                l.check_index = ((idx + 1u64) % l.child_lights.len()).to_u32()
+            }
+        } else {
+            l.check_index = ((idx + 1u64) % l.child_lights.len()).to_u32()
+        }
+    }
+
+    // 2. Respect placement cooldown (matches upstream `if (--this.placementCooldown > 0) return;`).
+    if l.placement_cooldown > 0i32 {
+        l.placement_cooldown -= 1i32
+        if l.placement_cooldown > 0i32 {
+            return changed
+        }
+    }
+
+    // 3. Respect tick rate and hardcap (`0` disables placement).
+    let rate: i32 = if tick_rate < 1i32 { 1i32 } else { tick_rate }
+    l.ticks = if l.ticks >= 2_147_483_646i32 { 0i32 } else { l.ticks + 1i32 }
+    if l.ticks % rate != 0i32 {
+        return changed
+    }
+    if hardcap <= 0i32 || l.child_lights.len() >= hardcap.to_u64() || !can_add_global {
+        return changed
+    }
+    let .Some(write_id) = states.invisible_light_write_id() else {
+        return changed
+    }
+    l.ticks = 0i32
+    l.placement_cooldown = 0i32
+
+    // 4. Sample random candidate in `(radius - nextInt(2 * radius)) + origin`.
+    let r: i32 = if radius < 1i32 { 1i32 } else if radius > MAX_FERAL_FLARE_RADIUS { MAX_FERAL_FLARE_RADIUS } else { radius }
+    let diameter: i32 = r * 2i32
+    let tx64: i64 = l.x.to_i64() + (r - rng_next_int(mut rng, diameter)).to_i64()
+    let ty64: i64 = l.y.to_i64() + (r - rng_next_int(mut rng, diameter)).to_i64()
+    let tz64: i64 = l.z.to_i64() + (r - rng_next_int(mut rng, diameter)).to_i64()
+    if tx64 < -30_000_000i64 || tx64 > 30_000_000i64 || tz64 < -30_000_000i64 || tz64 > 30_000_000i64 {
+        return changed
+    }
+    let tx: i32 = tx64.to_i32()
+    let tz: i32 = tz64.to_i32()
+    if !marrow.WorldRead.is_loaded(l.dim, tx >> 4i32, tz >> 4i32) {
+        return changed
+    }
+
+    let (min_y, max_y): (i32, i32) = dim_bounds(l.dim)
+    let surface_y: i32 = query_world_surface_y(states, l.dim, tx, tz, min_y, max_y)
+    let ty_clamped: i64 = if ty64 > surface_y.to_i64() + 4i64 {
+        surface_y.to_i64() + 4i64
+    } else {
+        ty64
+    }
+    let ty: i32 = if ty_clamped > max_y.to_i64() {
+        max_y
+    } else if ty_clamped < min_y.to_i64() {
+        min_y
+    } else {
+        ty_clamped.to_i32()
+    }
+
+    // 5. Place only into empty air whose block light is strictly below `feralFlareMinLightLevel`.
+    let cur: u32 = marrow.WorldRead.get_block(l.dim, tx, ty, tz)
+    if cur != 0u32 {
+        return changed
+    }
+    let (block_light, _sky_light): (u8, u8) = marrow.WorldRead.light_at(l.dim, tx, ty, tz)
+    if block_light.to_i32() >= min_light {
+        return changed
+    }
+    if l.use_line_of_sight && !has_lantern_line_of_sight(l.dim, tx, ty, tz, l.x, l.y, l.z) {
+        return changed
+    }
+
+    let pos: BlockPos3 = BlockPos3 { x: tx, y: ty, z: tz }
+    marrow.WorldWrite.set_block(l.dim, tx, ty, tz, write_id)
+    if !l.has_child(pos) {
+        l.child_lights.push(pos)
+    }
+    true
+}
+
+priv fn run_stale_blocking_light_cleanup(mut st: LiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    if st.lights.total == 0u64 || st.lights.dims.is_empty() {
+        return
+    }
+    let checks: u64 = 0u64
+    let empty_dims_seen: u64 = 0u64
+    let ch: u64 = st.hashes.ch_s2c
+    while checks < CLEANUP_CHECKS_PER_TICK && st.lights.total > 0u64 {
+        let nd: u64 = st.lights.dims.len()
+        if empty_dims_seen >= nd {
+            break
+        }
+        if st.lights.cleanup_dim_idx >= nd {
+            st.lights.cleanup_dim_idx = 0u64
+            st.lights.cleanup_entry_idx = 0u64
+        }
+        let di: u64 = st.lights.cleanup_dim_idx
+        let ne: u64 = st.lights.dims[di].xs.len()
+        if ne == 0u64 {
+            st.lights.cleanup_dim_idx = (di + 1u64) % nd
+            st.lights.cleanup_entry_idx = 0u64
+            empty_dims_seen += 1u64
+            continue
+        }
+        empty_dims_seen = 0u64
+        if st.lights.cleanup_entry_idx >= ne {
+            st.lights.cleanup_dim_idx = (di + 1u64) % nd
+            st.lights.cleanup_entry_idx = 0u64
+            continue
+        }
+        let ei: u64 = st.lights.cleanup_entry_idx
+        let dim: i32 = st.lights.dims[di].dim
+        let x: i32 = st.lights.dims[di].xs[ei]
+        let y: i32 = st.lights.dims[di].ys[ei]
+        let z: i32 = st.lights.dims[di].zs[ei]
+        let kb: u8 = st.lights.dims[di].kinds[ei]
+        checks += 1u64
+
+        let removed: bool = false
+        if light_kind_from_u8(kb) is .Some(kind) && st.states.can_verify_kind(kind) {
+            if marrow.WorldRead.is_loaded(dim, x >> 4i32, z >> 4i32) {
+                let sid: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+                if sid != BLOCK_UNLOADED_ID {
+                    let ok: bool = match kind {
+                        .MegaTorch => st.states.is_megatorch(sid),
+                        .DreadLamp => st.states.is_dreadlamp(sid),
+                    }
+                    if !ok {
+                        st.lights.remove_at(di, ei)
+                        let _: bool = st.overlays.remove(dim, x, y, z)
+                        broadcast_s2c_all(ch, .RemoveOverlay { dim, x, y, z })
+                        close_sessions_at(mut st, dim, x, y, z)
+                        st.dirty = true
+                        marrow.Save.mark_dirty()
+                        removed = true
+                    }
+                }
+            }
+        }
+        if !removed {
+            st.lights.cleanup_entry_idx = ei + 1u64
+        }
+    }
+}
+
+priv fn run_stale_lantern_cleanup(mut st: LiveState) needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save, marrow.Net } {
+    if !st.states.can_verify_lantern() || st.lanterns.items.is_empty() {
+        return
+    }
+    let checks: u64 = 0u64
+    let max_c: u64 = if st.lanterns.items.len() < LANTERN_STALE_CHECKS_PER_TICK {
+        st.lanterns.items.len()
+    } else {
+        LANTERN_STALE_CHECKS_PER_TICK
+    }
+    while checks < max_c && !st.lanterns.items.is_empty() {
+        if st.lanterns.stale_cursor >= st.lanterns.items.len() {
+            st.lanterns.stale_cursor = 0u64
+        }
+        let idx: u64 = st.lanterns.stale_cursor
+        let dim: i32 = st.lanterns.items[idx].dim
+        let x: i32 = st.lanterns.items[idx].x
+        let y: i32 = st.lanterns.items[idx].y
+        let z: i32 = st.lanterns.items[idx].z
+        checks += 1u64
+        if marrow.WorldRead.is_loaded(dim, x >> 4i32, z >> 4i32) {
+            let sid: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+            if sid != BLOCK_UNLOADED_ID && !st.states.is_lantern(sid) {
+                destroy_lantern_at_index(mut st, idx)
+                continue
+            }
+        }
+        st.lanterns.stale_cursor = idx + 1u64
+    }
+}
+
+priv fn activate_frozen_pearl(mut st: LiveState, dim: i32, cx: i32, cy: i32, cz: i32) -> u32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
+    // Play `SoundEvents.LAVA_EXTINGUISH`, `SoundSource.BLOCKS` (flags = 0), vol 0.7, pitch 0.6.
+    marrow.WorldWrite.play_sound(
+        st.hashes.sound_lava_extinguish,
+        0u64,
+        dim,
+        marrow.Vec3d { x: cx.to_f64(), y: cy.to_f64(), z: cz.to_f64() },
+        FROZEN_PEARL_SOUND_VOL,
+        FROZEN_PEARL_SOUND_PITCH,
+        0u16,
+    )
+    if !st.states.can_verify_invisible_light() {
+        return 0u32
+    }
+    let (min_by, max_by): (i32, i32) = dim_bounds(dim)
+    let r: i32 = FROZEN_PEARL_RADIUS
+    let min_x: i32 = cx - r
+    let max_x: i32 = cx + r
+    let min_z: i32 = cz - r
+    let max_z: i32 = cz + r
+    let min_y: i32 = if cy - r < min_by { min_by } else { cy - r }
+    let max_y: i32 = if cy + r > max_by { max_by } else { cy + r }
+    if min_y > max_y {
+        return 0u32
+    }
+
+    // Scan one 31x1x31 horizontal layer (961 u32 = 3,844 B) per `get_blocks` call.
+    let slice: [u32; 961] = [0u32; 961]
+    let states: BlockStateCache = st.states
+    let cleared: u32 = 0u32
+    let y: i32 = min_y
+    while y <= max_y {
+        let got: u32 = marrow.WorldRead.get_blocks(dim, min_x, y, min_z, 31u32, 1u32, 31u32, mut slice)
+        if got == 961u32 {
+            let dz: i32 = 0i32
+            while dz < 31i32 {
+                let row: u64 = dz.to_u64() * 31u64
+                let dx: i32 = 0i32
+                while dx < 31i32 {
+                    let sid: u32 = slice[row + dx.to_u64()]
+                    if sid != 0u32 && sid != BLOCK_UNLOADED_ID && states.is_invisible_light(sid) {
+                        marrow.WorldWrite.set_block(dim, min_x + dx, y, min_z + dz, 0u32)
+                        cleared += 1u32
+                    }
+                    dx += 1i32
+                }
+                dz += 1i32
+            }
+        } else {
+            let dz: i32 = 0i32
+            while dz < 31i32 {
+                let dx: i32 = 0i32
+                while dx < 31i32 {
+                    let sid: u32 = marrow.WorldRead.get_block(dim, min_x + dx, y, min_z + dz)
+                    if sid != 0u32 && sid != BLOCK_UNLOADED_ID && states.is_invisible_light(sid) {
+                        marrow.WorldWrite.set_block(dim, min_x + dx, y, min_z + dz, 0u32)
+                        cleared += 1u32
+                    }
+                    dx += 1i32
+                }
+                dz += 1i32
+            }
+        }
+        y += 1i32
+    }
+
+    let untracked: u64 = st.lanterns.untrack_in_box(dim, min_x, min_y, min_z, max_x, max_y, max_z)
+    if untracked > 0u64 {
+        st.dirty = true
+        marrow.Save.mark_dirty()
+    }
+    st.last_pearl_cleared = cleared
+    cleared
+}
+
+// ---------------------------------------------------------------------------
+// Save / load helpers
+// ---------------------------------------------------------------------------
+
+priv fn load_blob_checked(key: u64, max_bytes: u64) -> (bool, Option<Vec<u8>>) needs { marrow.Save } {
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Save.load_blob(key, mut empty)
+    if total < 0i64 {
+        return (false, .None)
+    }
+    let sz: u64 = total.to_u64()
+    if sz == 0u64 || sz > max_bytes {
+        return (true, .None)
+    }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(sz)
+    let i: u64 = 0u64
+    while i < sz {
+        buf.push(0u8)
+        i += 1u64
+    }
+    let got: i64 = marrow.Save.load_blob(key, mut buf.view_of_mut())
+    if got != total {
+        return (true, .None)
+    }
+    (true, .Some(move buf))
+}
+
+priv fn persist_world(mut st: LiveState) needs { marrow.Core, marrow.Save } {
+    let raw: Vec<u8> = encode_world_save(st.lights, st.lanterns)
+    if marrow.Save.save_blob(SAVE_KEY_WORLD, raw.view_of()) {
+        st.dirty = false
+    } else {
+        marrow.Core.log(.Error, "[torchmaster] Failed to save TMS1 world blob (${raw.len()} bytes)")
+    }
+}
+
+priv fn clear_session_state(mut st: LiveState) {
+    ui_clear_screen(mut st.ui)
+    st.overlays.clear()
+    st.sessions.clear()
+    st.rate_limits.clear()
+    st.client_has_remote_sync = false
+}
+
+// ---------------------------------------------------------------------------
+// Public Marrow SDK v3 hooks
+// ---------------------------------------------------------------------------
+
+/// Initializes Torchmaster state, seeds PRNG, and loads configuration.
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let seed: u64 = marrow.Core.rng_seed()
+    if seed != 0u64 {
+        sl[0u64].rng = seed ^ 0x544F_5243_484D_5354u64
+    }
+    sl[0u64].cfg = load_config()
+    marrow.Core.log(.Info, "Initializing Torchmaster for platform Marrow (debug=${sl[0u64].cfg.enable_debug_logging})")
+    release_state(move lease)
+}
+
+/// Releases GPU resources and clears session-only UI/overlay state on shutdown.
+pub fn on_shutdown() needs { marrow.Core, marrow.Gpu, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].dirty {
+        persist_world(mut sl[0u64])
+    }
+    clear_session_state(mut sl[0u64])
+    sl[0u64].render.destroy()
+    release_state(move lease)
+}
+
+/// Reloads `torchmaster.*` configuration, refreshes entity filter overrides, and syncs display config.
+pub fn on_config_reload() needs { marrow.Core, marrow.Save, marrow.Data, marrow.WorldRead, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    sl[0u64].cfg = load_config()
+    reload_entity_filters(mut sl[0u64])
+    let pkt: S2cPacket = .SyncConfig {
+        mega_radius: sl[0u64].cfg.mega_torch_radius,
+        dread_radius: sl[0u64].cfg.dread_lamp_radius,
+        beginner_tooltips: sl[0u64].cfg.beginner_tooltips,
+    }
+    broadcast_s2c_all(sl[0u64].hashes.ch_s2c, pkt)
+    release_state(move lease)
+}
+
+/// Loads persisted `TMS1` world data, reloads entity filters, and clears session-only UI/overlays.
+pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.Data } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    // Always clear session-only UI and overlays (Loaded, Absent, and Failed -> zero ghost screens).
+    clear_session_state(mut sl[0u64])
+    sl[0u64].states = BlockStateCache.empty()
+    sl[0u64].lights.clear()
+    sl[0u64].lanterns.clear()
+    sl[0u64].dirty = false
+    sl[0u64].cfg = load_config()
+    refresh_def_ids(mut sl[0u64])
+    reload_entity_filters(mut sl[0u64])
+
+    let (present, data_opt): (bool, Option<Vec<u8>>) = load_blob_checked(SAVE_KEY_WORLD, SAVE_MAX_BYTES)
+    if present {
+        match data_opt {
+            .Some(raw) => match decode_world_save(raw.view_of()) {
+                .Ok(dec) => {
+                    sl[0u64].lights = move dec.lights
+                    sl[0u64].lanterns = move dec.lanterns
+                    marrow.Core.log(
+                        .Info,
+                        "[torchmaster] Loaded ${sl[0u64].lights.total} blocking lights and ${sl[0u64].lanterns.items.len()} feral flare lanterns",
+                    )
+                },
+                .Err(_err) => {
+                    marrow.Core.log(.Warn, "[torchmaster] Rejected corrupt or unsupported TMS1 save blob; starting empty")
+                },
+            },
+            .None => {
+                marrow.Core.log(.Warn, "[torchmaster] Rejected empty or oversized TMS1 save blob; starting empty")
+            },
+        }
+    }
+    release_state(move lease)
+}
+
+/// Persists the `TMS1` world save blob when requested by the host.
+pub fn on_world_save() needs { marrow.Core, marrow.Save } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    persist_world(mut sl[0u64])
+    release_state(move lease)
+}
+
+/// Syncs server-authoritative display config to a joining player.
+pub fn on_player_join() needs { marrow.Core, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 { return }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    send_s2c(
+        sl[0u64].hashes.ch_s2c,
+        ev.player_id,
+        .SyncConfig {
+            mega_radius: sl[0u64].cfg.mega_torch_radius,
+            dread_radius: sl[0u64].cfg.dread_lamp_radius,
+            beginner_tooltips: sl[0u64].cfg.beginner_tooltips,
+        },
+    )
+    release_state(move lease)
+}
+
+/// Clears session and rate-limit state when a player disconnects.
+pub fn on_player_leave() needs { marrow.Core } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 { return }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    set_session(mut sl[0u64], ev.player_id, .None, 0i32, 0i32, 0i32, 0i32)
+    let i: u64 = 0u64
+    while i < sl[0u64].rate_limits.len() {
+        if sl[0u64].rate_limits[i].player_id == ev.player_id {
+            let last: u64 = sl[0u64].rate_limits.len() - 1u64
+            if i < last {
+                sl[0u64].rate_limits[i] = sl[0u64].rate_limits[last]
+            }
+            let _p: RateBucket = try { sl[0u64].rate_limits.pop()? } catch {
+                NotFound { .. } => RateBucket { player_id: 0u32, window_tick: 0u64, count: 0u16 },
+            }
+            break
+        }
+        i += 1u64
+    }
+    release_state(move lease)
+}
+
+/// Server tick: runs rate-limited stale-torch/lantern cleanup, validates open lantern sessions,
+/// and ticks every loaded Feral Flare Lantern.
+pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].lights.total == 0u64 && sl[0u64].lanterns.items.is_empty() && sl[0u64].sessions.is_empty() {
+        release_state(move lease)
+        return
+    }
+    ensure_block_states(mut sl[0u64])
+
+    run_stale_blocking_light_cleanup(mut sl[0u64])
+    run_stale_lantern_cleanup(mut sl[0u64])
+
+    // Tick all Feral Flare Lanterns.
+    if !sl[0u64].lanterns.items.is_empty() {
+        let states: BlockStateCache = sl[0u64].states
+        let radius: i32 = sl[0u64].cfg.feral_flare_radius
+        let tick_rate: i32 = sl[0u64].cfg.feral_flare_tick_rate
+        let min_light: i32 = sl[0u64].cfg.feral_flare_min_light_level
+        let hardcap: i32 = sl[0u64].cfg.feral_flare_light_hardcap
+        let total_children: u64 = sl[0u64].lanterns.total_child_lights()
+        let rng: u64 = sl[0u64].rng
+        let any_changed: bool = false
+        let i: u64 = 0u64
+        while i < sl[0u64].lanterns.items.len() {
+            let before: u64 = sl[0u64].lanterns.items[i].child_lights.len()
+            let can_add: bool = total_children < MAX_TOTAL_CHILD_LIGHTS
+            let chg: bool = tick_one_lantern(
+                mut sl[0u64].lanterns.items[i],
+                mut rng,
+                states,
+                radius,
+                tick_rate,
+                min_light,
+                hardcap,
+                can_add,
+            )
+            let after: u64 = sl[0u64].lanterns.items[i].child_lights.len()
+            if after >= before {
+                total_children += after - before
+            } else {
+                total_children -= before - after
+            }
+            if chg {
+                any_changed = true
+            }
+            i += 1u64
+        }
+        sl[0u64].rng = rng
+        if any_changed {
+            sl[0u64].dirty = true
+            marrow.Save.mark_dirty()
+        }
+    }
+
+    // Close open Feral Flare Lantern sessions that are no longer `stillValid` (moved > 8 blocks, died, changed dim).
+    let ch: u64 = sl[0u64].hashes.ch_s2c
+    let si: u64 = 0u64
+    while si < sl[0u64].sessions.len() {
+        let s: OpenSession = sl[0u64].sessions[si]
+        if s.kind == .Lantern && !is_player_valid_for_lantern(sl[0u64], s.player_id, s.dim, s.x, s.y, s.z) {
+            let _: bool = marrow.WorldWrite.close_screen(s.player_id)
+            send_s2c(ch, s.player_id, .CloseScreen)
+            if !sl[0u64].client_has_remote_sync
+                && sl[0u64].ui.screen == .Lantern
+                && sl[0u64].ui.dim == s.dim && sl[0u64].ui.x == s.x && sl[0u64].ui.y == s.y && sl[0u64].ui.z == s.z
+            {
+                ui_clear_screen(mut sl[0u64].ui)
+            }
+            let last: u64 = sl[0u64].sessions.len() - 1u64
+            if si < last {
+                sl[0u64].sessions[si] = sl[0u64].sessions[last]
+            }
+            let _p: OpenSession = try { sl[0u64].sessions.pop()? } catch { NotFound { .. } => s }
+        } else {
+            si += 1u64
+        }
+    }
+
+    release_state(move lease)
+}
+
+/// Client tick: detects external host screen close (death, disconnect, pause replacement).
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].ui.screen != .None {
+        if marrow.Ui.gui_screen_open() {
+            sl[0u64].ui.saw_host_screen = true
+        } else if sl[0u64].ui.saw_host_screen {
+            let ch: u64 = sl[0u64].hashes.ch_c2s
+            ui_clear_screen(mut sl[0u64].ui)
+            send_c2s(ch, .CloseScreen)
+        } else if sl[0u64].ui.open_grace_ticks > 0u8 {
+            sl[0u64].ui.open_grace_ticks -= 1u8
+        }
+    }
+    release_state(move lease)
+}
+
+/// Input hook: closes the active Torchmaster screen on `Escape` or `E` (neither screen has a text field).
+pub fn on_input() needs { marrow.Core, marrow.Input, marrow.Ui, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let tick: u64 = marrow.Core.tick()
+    let has_open: bool = sl[0u64].ui.screen != .None
+
+    if sl[0u64].ui.esc_tap_latched && tick != sl[0u64].ui.esc_tap_tick {
+        sl[0u64].ui.esc_tap_latched = false
+    }
+    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let prev_esc: bool = sl[0u64].ui.prev_esc_down
+    let esc_rising: bool = esc_down && !prev_esc
+    let esc_tap: bool = false
+    if !esc_down && !prev_esc && (has_open || sl[0u64].ui.esc_tap_latched) {
+        if !marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+            sl[0u64].ui.esc_tap_latched = false
+        } else if has_open && !sl[0u64].ui.esc_tap_latched {
+            esc_tap = true
+        }
+    }
+    sl[0u64].ui.prev_esc_down = esc_down
+    let esc_edge: bool = esc_rising || esc_tap
+    if esc_edge && has_open {
+        sl[0u64].ui.esc_tap_latched = true
+        sl[0u64].ui.esc_tap_tick = tick
+    }
+
+    if sl[0u64].ui.e_tap_latched && tick != sl[0u64].ui.e_tap_tick {
+        sl[0u64].ui.e_tap_latched = false
+    }
+    let e_down: bool = marrow.Input.key_down(marrow.KEY_E)
+    let prev_e: bool = sl[0u64].ui.prev_e_down
+    let e_rising: bool = e_down && !prev_e
+    let e_tap: bool = false
+    if !e_down && !prev_e && (has_open || sl[0u64].ui.e_tap_latched) {
+        if !marrow.Input.key_just_pressed(marrow.KEY_E) {
+            sl[0u64].ui.e_tap_latched = false
+        } else if has_open && !sl[0u64].ui.e_tap_latched {
+            e_tap = true
+        }
+    }
+    sl[0u64].ui.prev_e_down = e_down
+    let e_edge: bool = e_rising || e_tap
+    if e_edge && has_open {
+        sl[0u64].ui.e_tap_latched = true
+        sl[0u64].ui.e_tap_tick = tick
+    }
+
+    if has_open && (esc_edge || (e_edge && sl[0u64].ui.screen == .Lantern)) {
+        let ch: u64 = sl[0u64].hashes.ch_c2s
+        ui_clear_screen(mut sl[0u64].ui)
+        let _: bool = marrow.Ui.close_local_screen()
+        send_c2s(ch, .CloseScreen)
+    }
+    release_state(move lease)
+}
+
+/// Registers newly placed Mega Torches, Dread Lamps, and Feral Flare Lanterns.
+pub fn on_block_place() needs { marrow.Core, marrow.WorldRead, marrow.Data, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    ensure_block_states(mut sl[0u64])
+    let .Some(kind) = resolve_event_block(sl[0u64], ev, true) else {
+        release_state(move lease)
+        return
+    }
+    match kind {
+        .MegaTorch => {
+            if sl[0u64].lights.register(ev.dim, ev.x, ev.y, ev.z, .MegaTorch) {
+                sl[0u64].dirty = true
+                marrow.Save.mark_dirty()
+            }
+        },
+        .DreadLamp => {
+            if sl[0u64].lights.register(ev.dim, ev.x, ev.y, ev.z, .DreadLamp) {
+                sl[0u64].dirty = true
+                marrow.Save.mark_dirty()
+            }
+        },
+        .FeralLantern => {
+            if sl[0u64].lanterns.register(ev.dim, ev.x, ev.y, ev.z) {
+                sl[0u64].dirty = true
+                marrow.Save.mark_dirty()
+            }
+        },
+        .InvisibleLight => {},
+    }
+    release_state(move lease)
+}
+
+/// Unregisters broken/removed Mega Torches and Dread Lamps (and clears their 3D overlays),
+/// and removes all owned `invisible_light` blocks when a Feral Flare Lantern is broken.
+pub fn on_block_break() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    ensure_block_states(mut sl[0u64])
+
+    // Also match by stored coordinate when `affectNeighborsAfterRemoval` fires without `block_hash`.
+    let kind_opt: Option<TmBlockKind> = resolve_event_block(sl[0u64], ev, false)
+    let ch: u64 = sl[0u64].hashes.ch_s2c
+
+    let is_mt: bool = kind_opt == .Some(.MegaTorch)
+    let is_dl: bool = kind_opt == .Some(.DreadLamp)
+    let is_fl: bool = kind_opt == .Some(.FeralLantern)
+
+    if is_mt || is_dl || (kind_opt.is_none() && sl[0u64].lights.get_kind(ev.dim, ev.x, ev.y, ev.z).is_some()) {
+        let only: Option<LightKind> = if is_mt { .Some(.MegaTorch) } else if is_dl { .Some(.DreadLamp) } else { .None }
+        if sl[0u64].lights.unregister(ev.dim, ev.x, ev.y, ev.z, only) {
+            sl[0u64].dirty = true
+            marrow.Save.mark_dirty()
+        }
+        let _: bool = sl[0u64].overlays.remove(ev.dim, ev.x, ev.y, ev.z)
+        broadcast_s2c_all(ch, .RemoveOverlay { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z })
+        close_sessions_at(mut sl[0u64], ev.dim, ev.x, ev.y, ev.z)
+    }
+
+    if is_fl || kind_opt.is_none() {
+        if sl[0u64].lanterns.find(ev.dim, ev.x, ev.y, ev.z) is .Some(idx) {
+            destroy_lantern_at_index(mut sl[0u64], idx)
+        }
+    }
+    release_state(move lease)
+}
+
+/// Opens `EntityBlockingLightSettingsScreen` (Mega Torch / Dread Lamp) or
+/// `FeralFlareLanternScreen` (Feral Flare Lantern) on right-click.
+/// Passes through shift-click with an item and waterlogging buckets on `megatorch`/`dreadlamp`.
+pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if ev.player_id == 0u32 || ev.hand != 0u8 {
+        return
+    }
+    let sneaking: bool = (ev.flags & 1u32) != 0u32
+    if sneaking && ev.item_hash != 0u64 {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    ensure_block_states(mut sl[0u64])
+    let .Some(kind) = resolve_event_block(sl[0u64], ev, true) else {
+        release_state(move lease)
+        return
+    }
+    let ch: u64 = sl[0u64].hashes.ch_s2c
+    match kind {
+        .MegaTorch => {
+            if is_waterlog_bucket(sl[0u64].hashes, ev.item_hash) {
+                release_state(move lease)
+                return
+            }
+            // Self-register if placed via `/setblock` before `MarrowBlock.onPlace` hook lands.
+            if sl[0u64].lights.register(ev.dim, ev.x, ev.y, ev.z, .MegaTorch) {
+                sl[0u64].dirty = true
+                marrow.Save.mark_dirty()
+            }
+            let range: i32 = sl[0u64].cfg.mega_torch_radius
+            set_session(mut sl[0u64], ev.player_id, .Volume, ev.dim, ev.x, ev.y, ev.z)
+            send_s2c(ch, ev.player_id, .OpenVolumeScreen { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z, kind: .MegaTorch, range })
+            let _: bool = marrow.WorldWrite.open_screen(ev.player_id, SCREEN_ID_VOLUME, ev.dim, ev.x, ev.y, ev.z)
+            if !sl[0u64].client_has_remote_sync {
+                apply_client_open_volume(mut sl[0u64], ev.dim, ev.x, ev.y, ev.z, .MegaTorch, range)
+            }
+            marrow.Core.cancel_event()
+        },
+        .DreadLamp => {
+            if is_waterlog_bucket(sl[0u64].hashes, ev.item_hash) {
+                release_state(move lease)
+                return
+            }
+            if sl[0u64].lights.register(ev.dim, ev.x, ev.y, ev.z, .DreadLamp) {
+                sl[0u64].dirty = true
+                marrow.Save.mark_dirty()
+            }
+            let range: i32 = sl[0u64].cfg.dread_lamp_radius
+            set_session(mut sl[0u64], ev.player_id, .Volume, ev.dim, ev.x, ev.y, ev.z)
+            send_s2c(ch, ev.player_id, .OpenVolumeScreen { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z, kind: .DreadLamp, range })
+            let _: bool = marrow.WorldWrite.open_screen(ev.player_id, SCREEN_ID_VOLUME, ev.dim, ev.x, ev.y, ev.z)
+            if !sl[0u64].client_has_remote_sync {
+                apply_client_open_volume(mut sl[0u64], ev.dim, ev.x, ev.y, ev.z, .DreadLamp, range)
+            }
+            marrow.Core.cancel_event()
+        },
+        .FeralLantern => {
+            if sl[0u64].lanterns.register(ev.dim, ev.x, ev.y, ev.z) {
+                sl[0u64].dirty = true
+                marrow.Save.mark_dirty()
+            }
+            let use_los: bool = match sl[0u64].lanterns.find(ev.dim, ev.x, ev.y, ev.z) {
+                .Some(idx) => sl[0u64].lanterns.items[idx].use_line_of_sight,
+                .None => false,
+            }
+            set_session(mut sl[0u64], ev.player_id, .Lantern, ev.dim, ev.x, ev.y, ev.z)
+            send_s2c(ch, ev.player_id, .OpenLanternScreen { dim: ev.dim, x: ev.x, y: ev.y, z: ev.z, use_los })
+            let _: bool = marrow.WorldWrite.open_screen(ev.player_id, SCREEN_ID_LANTERN, ev.dim, ev.x, ev.y, ev.z)
+            if !sl[0u64].client_has_remote_sync {
+                apply_client_open_lantern(mut sl[0u64], ev.dim, ev.x, ev.y, ev.z, use_los)
+            }
+            marrow.Core.cancel_event()
+        },
+        .InvisibleLight => {},
+    }
+    release_state(move lease)
+}
+
+/// Handles `FrozenPearlItem.use`: clears all `invisible_light` blocks in `[-15..=15]^3`
+/// around `player.blockPosition()`, plays `minecraft:block.lava.extinguish`, and cancels the event.
+pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save } {
+    let ev: marrow.EventContext = marrow.Core.event_context()
+    if (ev.flags & marrow.EV_FLAG_ENTITY_INTERACT) != 0u32 {
+        return
+    }
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if ev.item_hash != sl[0u64].hashes.frozen_pearl {
+        release_state(move lease)
+        return
+    }
+    // Match upstream `FrozenPearlItem`: only `use()` is overridden, so `useOn()` passes
+    // and lets vanilla blocks interact or fall through to `use()` (where `face == 255`, `block_state_id == 0`).
+    let is_use_on: bool = ev.face <= 5u8 && ev.block_state_id != 0u32
+    if is_use_on {
+        release_state(move lease)
+        return
+    }
+    ensure_block_states(mut sl[0u64])
+    // For in-air `use()`, `HostCoreRuntime.dispatchItemAction` zeroes `pos64`, so read the
+    // acting player's mirrored server position (also required for multiplayer accuracy).
+    let (dim, cx, cy, cz): (i32, i32, i32, i32) = if ev.player_id != 0u32 {
+        let p: marrow.Vec3d = marrow.WorldRead.player_pos(ev.player_id)
+        let pd: i32 = marrow.WorldRead.player_dim(ev.player_id)
+        if std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+            && !(p.x == 0.0f64 && p.y == 0.0f64 && p.z == 0.0f64 && (ev.x != 0i32 || ev.y != 0i32 || ev.z != 0i32))
+        {
+            (pd, floor_block_coord(p.x), floor_block_coord(p.y), floor_block_coord(p.z))
+        } else {
+            (ev.dim, ev.x, ev.y, ev.z)
+        }
+    } else {
+        (ev.dim, ev.x, ev.y, ev.z)
+    }
+    let cleared: u32 = activate_frozen_pearl(mut sl[0u64], dim, cx, cy, cz)
+    if sl[0u64].cfg.enable_debug_logging {
+        marrow.Core.log(.Info, "[torchmaster] Frozen Pearl cleared ${cleared} invisible_light blocks at (${cx}, ${cy}, ${cz}) in dim ${dim}")
+    }
+    marrow.Core.cancel_event()
+    release_state(move lease)
+}
+
+/// Handles `/torchmaster {torchdump, entitydump, try_setup_siege}` with strict `perm_level >= 2` enforcement.
+pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.Data } {
+    let ce: marrow.CommandEvent = marrow.current_command_event()
+    let cmd: TmCommand = parse_tm_command(ce.text)
+    if cmd == .NotOurs {
+        return
+    }
+    // Always consume recognized `/torchmaster` commands so vanilla does not emit duplicate errors.
+    marrow.Core.cancel_event()
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+
+    if !command_perm_allowed(cmd, ce.perm_level) {
+        notify_sender(
+            mut sl[0u64],
+            ce.sender_id,
+            "torchmaster.command.permission_denied",
+            "Permission denied for /torchmaster (requires level 2, sender has ${ce.perm_level})",
+        )
+        release_state(move lease)
+        return
+    }
+
+    match cmd {
+        .NotOurs => {},
+        .Root => {
+            notify_sender(
+                mut sl[0u64],
+                ce.sender_id,
+                "torchmaster.command.usage",
+                "Usage: /torchmaster <torchdump|entitydump|try_setup_siege>",
+            )
+        },
+        .InvalidUsage => {
+            notify_sender(
+                mut sl[0u64],
+                ce.sender_id,
+                "torchmaster.command.usage",
+                "Usage: /torchmaster <torchdump|entitydump|try_setup_siege>",
+            )
+        },
+        .TorchDump => {
+            marrow.Core.log(.Info, "#################################")
+            marrow.Core.log(.Info, "# Torchmaster Torch Dump Start  #")
+            marrow.Core.log(.Info, "#################################")
+            let di: u64 = 0u64
+            while di < sl[0u64].lights.dims.len() {
+                let dim: i32 = sl[0u64].lights.dims[di].dim
+                let dname: str = resolve_dim_name(dim)
+                marrow.Core.log(.Info, "Torches in dimension ${dname}:")
+                let n: u64 = sl[0u64].lights.dims[di].xs.len()
+                let i: u64 = 0u64
+                while i < n {
+                    let x: i32 = sl[0u64].lights.dims[di].xs[i]
+                    let y: i32 = sl[0u64].lights.dims[di].ys[i]
+                    let z: i32 = sl[0u64].lights.dims[di].zs[i]
+                    let label: str = match light_kind_from_u8(sl[0u64].lights.dims[di].kinds[i]) {
+                        .Some(k) => light_kind_display_name(k),
+                        .None => "Unknown",
+                    }
+                    marrow.Core.log(.Info, "  ${label} @ (${x}, ${y}, ${z})")
+                    i += 1u64
+                }
+                di += 1u64
+            }
+            marrow.Core.log(.Info, "Total blocking lights: ${sl[0u64].lights.total}, Feral Flare Lanterns: ${sl[0u64].lanterns.items.len()}, child lights: ${sl[0u64].lanterns.total_child_lights()}")
+            marrow.Core.log(.Info, "#################################")
+            marrow.Core.log(.Info, "# Torchmaster Torch Dump End    #")
+            marrow.Core.log(.Info, "#################################")
+            sl[0u64].torch_dump_count += 1u32
+            notify_sender(
+                mut sl[0u64],
+                ce.sender_id,
+                "torchmaster.command.torch_dump.completed",
+                "Torches have been dumped to the log file",
+            )
+        },
+        .EntityDump => {
+            if sl[0u64].known_entity_names.is_empty() {
+                reload_entity_filters(mut sl[0u64])
+            }
+            marrow.Core.log(.Info, "#################################")
+            marrow.Core.log(.Info, "# Torchmaster Entity Dump Start #")
+            marrow.Core.log(.Info, "#################################")
+            marrow.Core.log(.Info, "List of registered entities (${sl[0u64].known_entity_names.len()}):")
+            let i: u64 = 0u64
+            while i < sl[0u64].known_entity_names.len() {
+                marrow.Core.log(.Info, "  ${sl[0u64].known_entity_names[i]}")
+                i += 1u64
+            }
+            marrow.Core.log(.Info, "Dread Lamp Registry Content (${sl[0u64].dread_filter.names.len()}):")
+            let di: u64 = 0u64
+            while di < sl[0u64].dread_filter.names.len() {
+                marrow.Core.log(.Info, "  ${sl[0u64].dread_filter.names[di]}")
+                di += 1u64
+            }
+            marrow.Core.log(.Info, "Mega Torch Registry Content (${sl[0u64].mega_filter.names.len()}):")
+            let mi: u64 = 0u64
+            while mi < sl[0u64].mega_filter.names.len() {
+                marrow.Core.log(.Info, "  ${sl[0u64].mega_filter.names[mi]}")
+                mi += 1u64
+            }
+            marrow.Core.log(.Info, "#################################")
+            marrow.Core.log(.Info, "# Torchmaster Entity Dump End   #")
+            marrow.Core.log(.Info, "#################################")
+            sl[0u64].entity_dump_count += 1u32
+            notify_sender(
+                mut sl[0u64],
+                ce.sender_id,
+                "torchmaster.command.entity_dump.completed",
+                "Entities have been dumped to the log file",
+            )
+        },
+        .TrySetupSiege => {
+            // Upstream uses reflection on `ServerLevel.customSpawners` / `VillageSiege`.
+            // Awaits `TM-GAP-05` non-reflective host trigger; report honestly without faking.
+            notify_sender(
+                mut sl[0u64],
+                ce.sender_id,
+                "torchmaster.command.try_setup_siege.unavailable",
+                "Village siege trigger is not available on this Marrow runtime",
+            )
+        },
+    }
+    release_state(move lease)
+}
+
+/// Server-authoritative `NetC2s` handler (validates length, rate limit, open session, alive, dim, reach, and block).
+pub fn on_net_c2s() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    ensure_block_states(mut sl[0u64])
+    let ch: u64 = sl[0u64].hashes.ch_c2s
+    let tick: u64 = marrow.Core.tick()
+    let buf: [u8; 64] = [0u8; 64]
+    let n: u64 = 0u64
+    while n < NET_RECV_PER_HOOK {
+        let .Some((sender_id, len)) = marrow.Net.recv(ch, mut buf) else {
+            break
+        }
+        n += 1u64
+        if sender_id == 0u32 || len.to_u64() > NET_C2S_MAX_BYTES {
+            continue
+        }
+        if !check_rate_limit(mut sl[0u64], sender_id, tick) {
+            continue
+        }
+        let .Some(pkt) = decode_c2s(buf[0u64..len.to_u64()]) else {
+            continue
+        }
+        match pkt {
+            .CloseScreen => {
+                set_session(mut sl[0u64], sender_id, .None, 0i32, 0i32, 0i32, 0i32)
+            },
+            .ToggleLanternLos { dim, x, y, z } => {
+                // Must have an active Lantern screen session for this exact coordinate.
+                let .Some(sess) = find_session(sl[0u64], sender_id) else {
+                    continue
+                }
+                if sess.kind != .Lantern || sess.dim != dim || sess.x != x || sess.y != y || sess.z != z {
+                    continue
+                }
+                if !is_player_valid_for_lantern(sl[0u64], sender_id, dim, x, y, z) {
+                    continue
+                }
+                let .Some(idx) = sl[0u64].lanterns.find(dim, x, y, z) else {
+                    continue
+                }
+                let cur: bool = sl[0u64].lanterns.items[idx].use_line_of_sight
+                set_lantern_use_los(mut sl[0u64], idx, !cur)
+            },
+        }
+    }
+    release_state(move lease)
+}
+
+/// Client-side `NetS2c` handler for screen opens, LoS sync, config sync, and overlay removal.
+pub fn on_net_s2c() needs { marrow.Core, marrow.Net, marrow.Ui } {
+    let .Some(lease) = claim_state() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let ch: u64 = sl[0u64].hashes.ch_s2c
+    let buf: [u8; 64] = [0u8; 64]
+    let n: u64 = 0u64
+    while n < NET_RECV_PER_HOOK {
+        let .Some((_from, len)) = marrow.Net.recv(ch, mut buf) else {
+            break
+        }
+        n += 1u64
+        if len.to_u64() > NET_S2C_MAX_BYTES {
+            continue
+        }
+        let .Some(pkt) = decode_s2c(buf[0u64..len.to_u64()]) else {
+            continue
+        }
+        sl[0u64].client_has_remote_sync = true
+        match pkt {
+            .OpenVolumeScreen { dim, x, y, z, kind, range } => {
+                apply_client_open_volume(mut sl[0u64], dim, x, y, z, kind, range)
+            },
+            .OpenLanternScreen { dim, x, y, z, use_los } => {
+                apply_client_open_lantern(mut sl[0u64], dim, x, y, z, use_los)
+            },
+            .SyncLanternLos { dim, x, y, z, use_los } => {
+                if sl[0u64].ui.screen == .Lantern
+                    && sl[0u64].ui.dim == dim && sl[0u64].ui.x == x && sl[0u64].ui.y == y && sl[0u64].ui.z == z
+                {
+                    sl[0u64].ui.use_los = use_los
+                }
+            },
+            .CloseScreen => {
+                ui_clear_screen(mut sl[0u64].ui)
+                let _: bool = marrow.Ui.close_local_screen()
+            },
+            .SyncConfig { mega_radius, dread_radius, beginner_tooltips } => {
+                sl[0u64].cfg.mega_torch_radius = mega_radius
+                sl[0u64].cfg.dread_lamp_radius = dread_radius
+                sl[0u64].cfg.beginner_tooltips = beginner_tooltips
+            },
+            .RemoveOverlay { dim, x, y, z } => {
+                let _: bool = sl[0u64].overlays.remove(dim, x, y, z)
+            },
+        }
+    }
+    release_state(move lease)
+}
+
+/// 2D HUD hook: renders the active Torchmaster screen only when its own `MarrowScreen` is active.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Assets, marrow.Net } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].ui.screen == .None {
+        release_state(move lease)
+        return
+    }
+    let sid: u32 = marrow.Ui.gui_screen_id()
+    let expected_sid: u32 = match sl[0u64].ui.screen {
+        .Volume => SCREEN_ID_VOLUME.to_u32(),
+        .Lantern => SCREEN_ID_LANTERN.to_u32(),
+        .None => 0u32,
+    }
+    if sid != 0u32 && sid != expected_sid {
+        release_state(move lease)
+        return
+    }
+    if marrow.Ui.gui_screen_open() {
+        sl[0u64].ui.saw_host_screen = true
+    } else if sl[0u64].ui.saw_host_screen {
+        ui_clear_screen(mut sl[0u64].ui)
+        release_state(move lease)
+        return
+    }
+
+    let u: ClientUiState = sl[0u64].ui
+    let act: GuiAction = render_active_screen(u, sl[0u64].overlays)
+    let ch_c2s: u64 = sl[0u64].hashes.ch_c2s
+    match act {
+        .None => {},
+        .ToggleVolume => {
+            if sl[0u64].overlays.get(u.dim, u.x, u.y, u.z).is_some() {
+                let _: bool = sl[0u64].overlays.remove(u.dim, u.x, u.y, u.z)
+            } else {
+                let _: bool = sl[0u64].overlays.set(u.dim, u.x, u.y, u.z, 0u8, u.range, true, true)
+            }
+        },
+        .CycleVolumeColor => {
+            if sl[0u64].overlays.get(u.dim, u.x, u.y, u.z) is .Some(info) {
+                let next_c: u8 = (info.color_index + 1u8) % 12u8
+                let _: bool = sl[0u64].overlays.set(
+                    u.dim, u.x, u.y, u.z,
+                    next_c, info.range, info.show_volume, info.show_location,
+                )
+            }
+        },
+        .ToggleLanternLos => {
+            send_c2s(ch_c2s, .ToggleLanternLos { dim: u.dim, x: u.x, y: u.y, z: u.z })
+        },
+        .Close => {
+            ui_clear_screen(mut sl[0u64].ui)
+            let _: bool = marrow.Ui.close_local_screen()
+            send_c2s(ch_c2s, .CloseScreen)
+        },
+    }
+    release_state(move lease)
+}
+
+/// 3D world render hook: renders active per-client, per-dimension `VolumeRendererOverlay` cubes and wireframes.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.WorldRead, marrow.Data } {
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else { return }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].overlays.entries.is_empty() {
+        release_state(move lease)
+        return
+    }
+    ensure_block_states(mut sl[0u64])
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let now_ns: u64 = marrow.Core.monotonic_ns()
+    let states: BlockStateCache = sl[0u64].states
+    let ov: VolumeOverlayStore = std.mem.replace<VolumeOverlayStore>(mut sl[0u64].overlays, VolumeOverlayStore.new())
+    let rc: VolumeRenderCache = std.mem.replace<VolumeRenderCache>(mut sl[0u64].render, VolumeRenderCache.new())
+    render_volume_overlays(mut ov, mut rc, states, cam, now_ns)
+    sl[0u64].overlays = move ov
+    sl[0u64].render = move rc
+    release_state(move lease)
+}

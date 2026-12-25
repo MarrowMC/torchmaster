@@ -1,0 +1,962 @@
+namespace torchmaster
+
+// Core data structures and zero-allocation spatial/spawn evaluators:
+// - `BlockingLightSoa`: per-dimension Structure-of-Arrays for Mega Torches and Dread Lamps.
+// - `LanternStore`: Feral Flare Lantern state, tracked `invisible_light` children, and
+//   multi-lantern ownership checks.
+// - `VolumeOverlayStore`: per-client, per-dimension session-only 3D range overlay entries.
+// - `BlockStateCache`: resolved global `BlockState` IDs and `MCNT` `def_id`s.
+
+/// Maximum tracked blocking lights (Mega Torch + Dread Lamp) across all dimensions.
+pub const MAX_BLOCKING_LIGHTS: u64 = 65_536u64
+/// Maximum tracked Feral Flare Lanterns across all dimensions.
+pub const MAX_LANTERNS: u64 = 16_384u64
+/// Maximum total tracked `invisible_light` children across all lanterns in a save blob.
+pub const MAX_TOTAL_CHILD_LIGHTS: u64 = 262_144u64
+/// Maximum active client-side 3D volume overlays.
+pub const MAX_VOLUME_OVERLAYS: u64 = 128u64
+/// Maximum stale blocking-light entries verified per server tick (rate-limited self-healing).
+pub const CLEANUP_CHECKS_PER_TICK: u64 = 4u64
+/// Maximum Feral Flare Lanterns verified for stale backing block per server tick.
+pub const LANTERN_STALE_CHECKS_PER_TICK: u64 = 4u64
+
+/// Kind of entity-blocking light block.
+@derive(Copy, Eq)
+pub enum LightKind {
+    /// Mega Torch (`torchmaster:megatorch`, wire byte `0`).
+    MegaTorch
+    /// Dread Lamp (`torchmaster:dreadlamp`, wire byte `1`).
+    DreadLamp
+}
+
+/// Encodes `LightKind` to its compact `u8` tag (`0` = MegaTorch, `1` = DreadLamp).
+@budget(max_heap_allocs: 0)
+pub fn light_kind_to_u8(k: LightKind) -> u8 {
+    match k {
+        .MegaTorch => 0u8,
+        .DreadLamp => 1u8,
+    }
+}
+
+/// Decodes a `u8` tag into `LightKind`, returning `.None` for unknown tags.
+@budget(max_heap_allocs: 0)
+pub fn light_kind_from_u8(v: u8) -> Option<LightKind> {
+    if v == 0u8 { return .Some(.MegaTorch) }
+    if v == 1u8 { return .Some(.DreadLamp) }
+    .None
+}
+
+/// Returns the upstream display name (`"Mega Torch"` or `"Dread Lamp"`).
+@budget(max_heap_allocs: 0)
+pub fn light_kind_display_name(k: LightKind) -> str {
+    match k {
+        .MegaTorch => "Mega Torch",
+        .DreadLamp => "Dread Lamp",
+    }
+}
+
+/// Returns the upstream serializer/registry key prefix (`"MT"` or `"DL"`).
+@budget(max_heap_allocs: 0)
+pub fn light_kind_prefix(k: LightKind) -> str {
+    match k {
+        .MegaTorch => "MT",
+        .DreadLamp => "DL",
+    }
+}
+
+/// Returns the configured cubic radius for `k`.
+@budget(max_heap_allocs: 0)
+pub fn light_kind_radius(cfg: TmConfig, k: LightKind) -> i32 {
+    match k {
+        .MegaTorch => cfg.mega_torch_radius,
+        .DreadLamp => cfg.dread_lamp_radius,
+    }
+}
+
+/// Integer 3D block coordinate.
+@derive(Copy, Eq)
+pub struct BlockPos3 {
+    /// Block X coordinate.
+    pub x: i32
+    /// Block Y coordinate.
+    pub y: i32
+    /// Block Z coordinate.
+    pub z: i32
+}
+
+/// Exact upstream `IDistanceLogic.Cubic` / `VolumeLogic.Cubic` check:
+/// `min = torch - range`, `max = torch + range + 1` (inclusive on all 6 faces).
+/// A range of `0` covers `[tx, tx + 1] x [ty, ty + 1] x [tz, tz + 1]`.
+/// Uses `f64` arithmetic so `range = i32::MAX` never overflows, and returns `false`
+/// for negative `range` or non-finite (`NaN`/infinity) coordinates.
+@budget(max_heap_allocs: 0)
+pub fn cubic_in_range(
+    pos_x: f64,
+    pos_y: f64,
+    pos_z: f64,
+    torch_x: i32,
+    torch_y: i32,
+    torch_z: i32,
+    range: i32,
+) -> bool {
+    if range < 0i32 {
+        return false
+    }
+    if !std.f64.is_finite(pos_x) || !std.f64.is_finite(pos_y) || !std.f64.is_finite(pos_z) {
+        return false
+    }
+    let r: f64 = range.to_f64()
+    let tx: f64 = torch_x.to_f64()
+    let ty: f64 = torch_y.to_f64()
+    let tz: f64 = torch_z.to_f64()
+    let min_x: f64 = tx - r
+    let min_y: f64 = ty - r
+    let min_z: f64 = tz - r
+    let max_x: f64 = tx + r + 1.0f64
+    let max_y: f64 = ty + r + 1.0f64
+    let max_z: f64 = tz + r + 1.0f64
+    min_x <= pos_x && max_x >= pos_x
+        && min_y <= pos_y && max_y >= pos_y
+        && min_z <= pos_z && max_z >= pos_z
+}
+
+/// Floors a finite `f64` world coordinate to `i32` block coordinate (clamped to `i32` range).
+@budget(max_heap_allocs: 0)
+pub fn floor_block_coord(v: f64) -> i32 {
+    if !std.f64.is_finite(v) {
+        return 0i32
+    }
+    let fl: f64 = std.f64.floor(v)
+    if fl <= -2_147_483_648.0f64 {
+        return -2_147_483_648i32
+    }
+    if fl >= 2_147_483_647.0f64 {
+        return 2_147_483_647i32
+    }
+    fl.to_i32()
+}
+
+/// Fast deterministic `xorshift64*` PRNG step (wrapping arithmetic, zero heap allocations).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn rng_next_u64(mut state: u64) -> u64 {
+    let x: u64 = if state == 0u64 { 0x9E37_79B9_7F4A_7C15u64 } else { state }
+    x = x ^ (x >> 12u64)
+    x = x ^ (x << 25u64)
+    x = x ^ (x >> 27u64)
+    state = x
+    x * 0x2545_F491_4F6C_DD1Du64
+}
+
+/// Returns a uniform-ish integer in `0..bound` (returns `0` when `bound <= 0`).
+@budget(max_heap_allocs: 0)
+pub fn rng_next_int(mut state: u64, bound: i32) -> i32 {
+    if bound <= 1i32 {
+        return 0i32
+    }
+    let v: u64 = rng_next_u64(mut state)
+    (v % bound.to_u64()).to_i32()
+}
+
+priv fn vec_i32_swap_remove(mut v: Vec<i32>, idx: u64) {
+    let n: u64 = v.len()
+    if idx >= n {
+        return
+    }
+    let last_idx: u64 = n - 1u64
+    if idx < last_idx {
+        v[idx] = v[last_idx]
+    }
+    let _p: i32 = try { v.pop()? } catch { NotFound { .. } => 0i32 }
+}
+
+priv fn vec_u8_swap_remove(mut v: Vec<u8>, idx: u64) {
+    let n: u64 = v.len()
+    if idx >= n {
+        return
+    }
+    let last_idx: u64 = n - 1u64
+    if idx < last_idx {
+        v[idx] = v[last_idx]
+    }
+    let _p: u8 = try { v.pop()? } catch { NotFound { .. } => 0u8 }
+}
+
+/// One dimension's Structure-of-Arrays of registered blocking lights.
+pub struct DimLightBucket {
+    /// Dimension identifier (`0` Overworld, `-1` Nether, `1` End, or custom).
+    pub dim: i32
+    /// Block X coordinates.
+    pub xs: Vec<i32>
+    /// Block Y coordinates.
+    pub ys: Vec<i32>
+    /// Block Z coordinates.
+    pub zs: Vec<i32>
+    /// Encoded `LightKind` (`0` = MegaTorch, `1` = DreadLamp).
+    pub kinds: Vec<u8>
+}
+
+/// Creates an empty `DimLightBucket` for `dim`.
+pub fn DimLightBucket.new(dim: i32) -> DimLightBucket {
+    DimLightBucket {
+        dim
+        xs: Vec.new<i32>()
+        ys: Vec.new<i32>()
+        zs: Vec.new<i32>()
+        kinds: Vec.new<u8>()
+    }
+}
+
+/// Per-dimension SoA store of all registered Mega Torches and Dread Lamps.
+pub struct BlockingLightSoa {
+    /// Per-dimension SoA buckets (typically 1..=3 dimensions).
+    pub dims: Vec<DimLightBucket>
+    /// Total registered light count across all dimensions.
+    pub total: u64
+    /// Round-robin dimension index for rate-limited stale-torch cleanup.
+    pub cleanup_dim_idx: u64
+    /// Round-robin entry index within `cleanup_dim_idx` for stale-torch cleanup.
+    pub cleanup_entry_idx: u64
+}
+
+/// Creates an empty `BlockingLightSoa`.
+pub fn BlockingLightSoa.new() -> BlockingLightSoa {
+    BlockingLightSoa {
+        dims: Vec.new<DimLightBucket>()
+        total: 0u64
+        cleanup_dim_idx: 0u64
+        cleanup_entry_idx: 0u64
+    }
+}
+
+/// Clears all registered blocking lights across every dimension.
+pub fn BlockingLightSoa.clear(mut s: BlockingLightSoa) {
+    s.dims.clear()
+    s.total = 0u64
+    s.cleanup_dim_idx = 0u64
+    s.cleanup_entry_idx = 0u64
+}
+
+/// Finds the bucket index for `dim` (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn BlockingLightSoa.find_dim(s: BlockingLightSoa, dim: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = s.dims.len()
+    while i < n {
+        if s.dims[i].dim == dim {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Registers (or updates the `kind` of) a blocking light at `(dim, x, y, z)`.
+/// Returns `true` if the store was modified, `false` if unchanged or at `MAX_BLOCKING_LIGHTS`.
+pub fn BlockingLightSoa.register(
+    mut s: BlockingLightSoa,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    kind: LightKind,
+) -> bool {
+    let kbyte: u8 = light_kind_to_u8(kind)
+    let di: u64 = match s.find_dim(dim) {
+        .Some(idx) => idx,
+        .None => {
+            if s.total >= MAX_BLOCKING_LIGHTS {
+                return false
+            }
+            let idx: u64 = s.dims.len()
+            s.dims.push(DimLightBucket.new(dim))
+            idx
+        },
+    }
+    let n: u64 = s.dims[di].xs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.dims[di].xs[i] == x && s.dims[di].ys[i] == y && s.dims[di].zs[i] == z {
+            if s.dims[di].kinds[i] == kbyte {
+                return false
+            }
+            s.dims[di].kinds[i] = kbyte
+            return true
+        }
+        i += 1u64
+    }
+    if s.total >= MAX_BLOCKING_LIGHTS {
+        return false
+    }
+    s.dims[di].xs.push(x)
+    s.dims[di].ys.push(y)
+    s.dims[di].zs.push(z)
+    s.dims[di].kinds.push(kbyte)
+    s.total += 1u64
+    true
+}
+
+/// Unregisters any blocking light at `(dim, x, y, z)` (optionally matching `only_kind`).
+/// Returns `true` if an entry was removed.
+pub fn BlockingLightSoa.unregister(
+    mut s: BlockingLightSoa,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    only_kind: Option<LightKind>,
+) -> bool {
+    let .Some(di) = s.find_dim(dim) else {
+        return false
+    }
+    let n: u64 = s.dims[di].xs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.dims[di].xs[i] == x && s.dims[di].ys[i] == y && s.dims[di].zs[i] == z {
+            if only_kind is .Some(wk) && s.dims[di].kinds[i] != light_kind_to_u8(wk) {
+                return false
+            }
+            s.remove_at(di, i)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Removes entry `ei` inside dimension bucket `di` via O(1) swap-remove.
+pub fn BlockingLightSoa.remove_at(mut s: BlockingLightSoa, di: u64, ei: u64) {
+    if di >= s.dims.len() || ei >= s.dims[di].xs.len() {
+        return
+    }
+    vec_i32_swap_remove(mut s.dims[di].xs, ei)
+    vec_i32_swap_remove(mut s.dims[di].ys, ei)
+    vec_i32_swap_remove(mut s.dims[di].zs, ei)
+    vec_u8_swap_remove(mut s.dims[di].kinds, ei)
+    if s.total > 0u64 {
+        s.total -= 1u64
+    }
+}
+
+/// Looks up the registered `LightKind` at `(dim, x, y, z)` (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn BlockingLightSoa.get_kind(s: BlockingLightSoa, dim: i32, x: i32, y: i32, z: i32) -> Option<LightKind> {
+    let .Some(di) = s.find_dim(dim) else {
+        return .None
+    }
+    let n: u64 = s.dims[di].xs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if s.dims[di].xs[i] == x && s.dims[di].ys[i] == y && s.dims[di].zs[i] == z {
+            return light_kind_from_u8(s.dims[di].kinds[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when any light of `kind` in `dim` covers `(x, y, z)` within `radius` (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn BlockingLightSoa.any_in_range(
+    s: BlockingLightSoa,
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    kind: LightKind,
+    radius: i32,
+) -> bool {
+    if radius < 0i32 || !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+        return false
+    }
+    let .Some(di) = s.find_dim(dim) else {
+        return false
+    }
+    let want: u8 = light_kind_to_u8(kind)
+    let r: f64 = radius.to_f64()
+    let xs: [i32] = s.dims[di].xs.view_of()
+    let ys: [i32] = s.dims[di].ys.view_of()
+    let zs: [i32] = s.dims[di].zs.view_of()
+    let kinds: [u8] = s.dims[di].kinds.view_of()
+    let n: u64 = xs.len()
+    let i: u64 = 0u64
+    while i < n {
+        if kinds[i] == want {
+            let tx: f64 = xs[i].to_f64()
+            if (tx - r) <= x && x <= (tx + r + 1.0f64) {
+                let tz: f64 = zs[i].to_f64()
+                if (tz - r) <= z && z <= (tz + r + 1.0f64) {
+                    let ty: f64 = ys[i].to_f64()
+                    if (ty - r) <= y && y <= (ty + r + 1.0f64) {
+                        return true
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Zero-allocation entity-blocking check matching upstream `FilteredLightManager.shouldBlockEntityType`.
+/// Checks filter membership once per light kind before scanning the dimension's SoA bucket.
+@budget(max_heap_allocs: 0)
+pub fn should_block_entity_at(
+    lights: BlockingLightSoa,
+    mega_filter: EntityFilterList,
+    dread_filter: EntityFilterList,
+    cfg: TmConfig,
+    entity_hash: u64,
+    category: MobCategory,
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> bool {
+    if lights.total == 0u64 {
+        return false
+    }
+    let check_mega: bool = mega_filter.matches_spawn(
+        entity_hash,
+        mega_torch_default_blocks_category(category),
+    )
+    let check_dread: bool = dread_filter.matches_spawn(
+        entity_hash,
+        dread_lamp_default_blocks_category(category),
+    )
+    if !check_mega && !check_dread {
+        return false
+    }
+    if check_mega && lights.any_in_range(dim, x, y, z, .MegaTorch, cfg.mega_torch_radius) {
+        return true
+    }
+    if check_dread && lights.any_in_range(dim, x, y, z, .DreadLamp, cfg.dread_lamp_radius) {
+        return true
+    }
+    false
+}
+
+/// Zero-allocation spawn-event evaluator matching upstream `TorchmasterEventHandler`
+/// (`onCheckSpawn`, `onPlayerSpawnPhantoms`, `onPatrolMemberSpawn`, `onVillageSiege`).
+/// Returns `true` when the spawn (or siege) MUST be cancelled.
+@budget(max_heap_allocs: 0)
+pub fn evaluate_spawn_event(
+    lights: BlockingLightSoa,
+    mega_filter: EntityFilterList,
+    dread_filter: EntityFilterList,
+    cfg: TmConfig,
+    kind: SpawnCheckKind,
+    reason: SpawnReason,
+    prior: SpawnPriorResult,
+    entity_hash: u64,
+    category: MobCategory,
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> bool {
+    if !cfg.aggressive_spawn_checks && prior == .Allow {
+        return false
+    }
+    match kind {
+        .Check => {
+            if is_intentional_spawn(reason) {
+                return false
+            }
+            if cfg.block_only_natural_spawns && !is_natural_spawn(reason) {
+                return false
+            }
+            should_block_entity_at(lights, mega_filter, dread_filter, cfg, entity_hash, category, dim, x, y, z)
+        },
+        .Phantom => {
+            // Upstream evaluates EntityType.PHANTOM at the target player's position.
+            should_block_entity_at(lights, mega_filter, dread_filter, cfg, entity_hash, category, dim, x, y, z)
+        },
+        .Patrol => {
+            // Upstream mc/1.21.11 evaluates the patrol member at pos.getBottomCenter().
+            should_block_entity_at(lights, mega_filter, dread_filter, cfg, entity_hash, category, dim, x, y, z)
+        },
+        .VillageSiege => {
+            // Upstream: only Mega Torch blocks village zombie sieges (Dread Lamp returns false).
+            if !cfg.block_village_sieges {
+                return false
+            }
+            lights.any_in_range(dim, x, y, z, .MegaTorch, cfg.mega_torch_radius)
+        },
+    }
+}
+
+/// Persistent server-side state for one placed Feral Flare Lantern.
+pub struct FeralLantern {
+    /// Dimension identifier.
+    pub dim: i32
+    /// Lantern block X coordinate.
+    pub x: i32
+    /// Lantern block Y coordinate.
+    pub y: i32
+    /// Lantern block Z coordinate.
+    pub z: i32
+    /// Tick counter modulo `feralFlareTickRate`.
+    pub ticks: i32
+    /// Remaining ticks before resuming placement after toggling line of sight.
+    pub placement_cooldown: i32
+    /// Whether placement requires an unobstructed line of sight (default `false`).
+    pub use_line_of_sight: bool
+    /// Round-robin index into `child_lights` for gradual orphan/replacement pruning.
+    pub check_index: u32
+    /// Owned `invisible_light` block positions placed by this lantern.
+    pub child_lights: Vec<BlockPos3>
+}
+
+/// Creates a fresh `FeralLantern` at `(dim, x, y, z)`.
+pub fn FeralLantern.new(dim: i32, x: i32, y: i32, z: i32) -> FeralLantern {
+    FeralLantern {
+        dim
+        x
+        y
+        z
+        ticks: 0i32
+        placement_cooldown: 0i32
+        use_line_of_sight: false
+        check_index: 0u32
+        child_lights: Vec.new<BlockPos3>()
+    }
+}
+
+/// Removes child light at `idx` from `l` using O(1) swap-remove.
+pub fn FeralLantern.remove_child_at(mut l: FeralLantern, idx: u64) {
+    let n: u64 = l.child_lights.len()
+    if idx >= n {
+        return
+    }
+    let last_idx: u64 = n - 1u64
+    if idx < last_idx {
+        l.child_lights[idx] = l.child_lights[last_idx]
+    }
+    let _p: BlockPos3 = try { l.child_lights.pop()? } catch {
+        NotFound { .. } => BlockPos3 { x: 0i32, y: 0i32, z: 0i32 },
+    }
+    if l.child_lights.is_empty() {
+        l.check_index = 0u32
+    } else if l.check_index.to_u64() >= l.child_lights.len() {
+        l.check_index = 0u32
+    }
+}
+
+/// Returns `true` when `l` already tracks `pos`.
+@budget(max_heap_allocs: 0)
+pub fn FeralLantern.has_child(l: FeralLantern, pos: BlockPos3) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = l.child_lights.len()
+    while i < n {
+        if l.child_lights[i] == pos {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Store of all active Feral Flare Lanterns across all dimensions.
+pub struct LanternStore {
+    /// Active lanterns.
+    pub items: Vec<FeralLantern>
+    /// Round-robin cursor for stale-lantern backing-block verification.
+    pub stale_cursor: u64
+}
+
+/// Creates an empty `LanternStore`.
+pub fn LanternStore.new() -> LanternStore {
+    LanternStore {
+        items: Vec.new<FeralLantern>()
+        stale_cursor: 0u64
+    }
+}
+
+/// Clears all tracked lanterns.
+pub fn LanternStore.clear(mut s: LanternStore) {
+    s.items.clear()
+    s.stale_cursor = 0u64
+}
+
+/// Finds a lantern index at `(dim, x, y, z)` (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn LanternStore.find(s: LanternStore, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = s.items.len()
+    while i < n {
+        if s.items[i].dim == dim
+            && s.items[i].x == x
+            && s.items[i].y == y
+            && s.items[i].z == z
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Registers a new Feral Flare Lantern at `(dim, x, y, z)` (idempotent).
+/// Returns `true` if newly inserted.
+pub fn LanternStore.register(mut s: LanternStore, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    if s.find(dim, x, y, z).is_some() {
+        return false
+    }
+    if s.items.len() >= MAX_LANTERNS {
+        return false
+    }
+    s.items.push(FeralLantern.new(dim, x, y, z))
+    true
+}
+
+/// Removes and returns the lantern at index `idx` via O(1) swap-remove.
+pub fn LanternStore.take_at(mut s: LanternStore, idx: u64) -> Option<FeralLantern> {
+    let n: u64 = s.items.len()
+    if idx >= n {
+        return .None
+    }
+    let last_idx: u64 = n - 1u64
+    let last_opt: Option<FeralLantern> = try { .Some(s.items.pop()?) } catch {
+        NotFound { .. } => .None,
+    }
+    let .Some(last) = last_opt else {
+        return .None
+    }
+    if idx == last_idx {
+        return .Some(move last)
+    }
+    let removed: FeralLantern = std.mem.replace<FeralLantern>(mut s.items[idx], move last)
+    .Some(move removed)
+}
+
+/// Returns `true` when any lantern OTHER than `exclude_idx` in `dim` also tracks `pos`.
+@budget(max_heap_allocs: 0)
+pub fn LanternStore.is_light_owned_by_other(
+    s: LanternStore,
+    exclude_idx: u64,
+    dim: i32,
+    pos: BlockPos3,
+) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = s.items.len()
+    while i < n {
+        if i != exclude_idx && s.items[i].dim == dim && s.items[i].has_child(pos) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the total number of tracked child lights across all lanterns.
+@budget(max_heap_allocs: 0)
+pub fn LanternStore.total_child_lights(s: LanternStore) -> u64 {
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.items.len() {
+        acc += s.items[i].child_lights.len()
+        i += 1u64
+    }
+    acc
+}
+
+/// Untracks any child light inside the inclusive cube `[cx-r..=cx+r]` in `dim`
+/// (called when a Frozen Pearl clears `invisible_light` blocks in that box).
+pub fn LanternStore.untrack_in_box(
+    mut s: LanternStore,
+    dim: i32,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32,
+) -> u64 {
+    let removed: u64 = 0u64
+    let li: u64 = 0u64
+    while li < s.items.len() {
+        if s.items[li].dim == dim {
+            let ci: u64 = 0u64
+            while ci < s.items[li].child_lights.len() {
+                let p: BlockPos3 = s.items[li].child_lights[ci]
+                if p.x >= min_x && p.x <= max_x
+                    && p.y >= min_y && p.y <= max_y
+                    && p.z >= min_z && p.z <= max_z
+                {
+                    s.items[li].remove_child_at(ci)
+                    removed += 1u64
+                } else {
+                    ci += 1u64
+                }
+            }
+        }
+        li += 1u64
+    }
+    removed
+}
+
+/// One per-client, per-dimension 3D volume overlay entry (matching upstream `VolumeRendererOverlay.LightInfo`).
+@derive(Copy, Eq)
+pub struct VolumeOverlayEntry {
+    /// Dimension identifier (prevents ghost rendering in other dimensions).
+    pub dim: i32
+    /// Torch/lamp block X coordinate.
+    pub x: i32
+    /// Torch/lamp block Y coordinate.
+    pub y: i32
+    /// Torch/lamp block Z coordinate.
+    pub z: i32
+    /// Palette index in `0..12`.
+    pub color_index: u8
+    /// Cubic half-range in blocks.
+    pub range: i32
+    /// Render the big `[pos-r, pos+r+1]` volume cube and wireframe.
+    pub show_volume: bool
+    /// Render the 1x1x1 marker cube around the torch/lamp itself.
+    pub show_location: bool
+}
+
+/// Session-only client-side store of enabled 3D volume overlays (never persisted).
+pub struct VolumeOverlayStore {
+    /// Active overlay entries (bounded by `MAX_VOLUME_OVERLAYS`).
+    pub entries: Vec<VolumeOverlayEntry>
+}
+
+/// Creates an empty `VolumeOverlayStore`.
+pub fn VolumeOverlayStore.new() -> VolumeOverlayStore {
+    VolumeOverlayStore { entries: Vec.new<VolumeOverlayEntry>() }
+}
+
+/// Clears all active overlays (called on world load, disconnect, and shutdown).
+pub fn VolumeOverlayStore.clear(mut s: VolumeOverlayStore) {
+    s.entries.clear()
+}
+
+/// Finds an overlay entry index at `(dim, x, y, z)` (zero heap allocations).
+@budget(max_heap_allocs: 0)
+pub fn VolumeOverlayStore.find(s: VolumeOverlayStore, dim: i32, x: i32, y: i32, z: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.entries.len() {
+        let e: VolumeOverlayEntry = s.entries[i]
+        if e.dim == dim && e.x == x && e.y == y && e.z == z {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Gets a copy of the overlay entry at `(dim, x, y, z)`.
+@budget(max_heap_allocs: 0)
+pub fn VolumeOverlayStore.get(s: VolumeOverlayStore, dim: i32, x: i32, y: i32, z: i32) -> Option<VolumeOverlayEntry> {
+    let .Some(i) = s.find(dim, x, y, z) else {
+        return .None
+    }
+    .Some(s.entries[i])
+}
+
+/// Inserts or updates an overlay entry at `(dim, x, y, z)`.
+pub fn VolumeOverlayStore.set(
+    mut s: VolumeOverlayStore,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    color_index: u8,
+    range: i32,
+    show_volume: bool,
+    show_location: bool,
+) -> bool {
+    let ci: u8 = color_index % 12u8
+    let clamped_r: i32 = if range < 0i32 { 0i32 } else { range }
+    let entry: VolumeOverlayEntry = VolumeOverlayEntry {
+        dim
+        x
+        y
+        z
+        color_index: ci
+        range: clamped_r
+        show_volume
+        show_location
+    }
+    if s.find(dim, x, y, z) is .Some(i) {
+        s.entries[i] = entry
+        return true
+    }
+    if s.entries.len() >= MAX_VOLUME_OVERLAYS {
+        return false
+    }
+    s.entries.push(entry)
+    true
+}
+
+/// Removes an overlay entry at `(dim, x, y, z)`.
+pub fn VolumeOverlayStore.remove(mut s: VolumeOverlayStore, dim: i32, x: i32, y: i32, z: i32) -> bool {
+    let .Some(i) = s.find(dim, x, y, z) else {
+        return false
+    }
+    s.remove_at(i)
+    true
+}
+
+/// Removes overlay entry at `idx` via O(1) swap-remove.
+pub fn VolumeOverlayStore.remove_at(mut s: VolumeOverlayStore, idx: u64) {
+    let n: u64 = s.entries.len()
+    if idx >= n {
+        return
+    }
+    let last_idx: u64 = n - 1u64
+    if idx < last_idx {
+        s.entries[idx] = s.entries[last_idx]
+    }
+    let _p: VolumeOverlayEntry = try { s.entries.pop()? } catch {
+        NotFound { .. } => VolumeOverlayEntry {
+            dim: 0i32, x: 0i32, y: 0i32, z: 0i32,
+            color_index: 0u8, range: 0i32, show_volume: false, show_location: false,
+        },
+    }
+}
+
+/// Cached global `BlockState` IDs and `MCNT` `def_id`s for Torchmaster's 4 blocks.
+/// Handles both live global `BlockState` IDs (including `waterlogged` and 6-way `facing`)
+/// and `MOD_BLOCK_STATE_BIT`-tagged IDs (used in `WorldWrite.set_block` and `SimHost`).
+@derive(Copy, Eq)
+pub struct BlockStateCache {
+    /// True once resolved against a live/sim block registry.
+    pub resolved: bool
+    /// `MCNT` `def_id` of `torchmaster:megatorch` (or `0xFFFF_FFFF`).
+    pub def_megatorch: u32
+    /// `MCNT` `def_id` of `torchmaster:dreadlamp` (or `0xFFFF_FFFF`).
+    pub def_dreadlamp: u32
+    /// `MCNT` `def_id` of `torchmaster:feral_flare_lantern` (or `0xFFFF_FFFF`).
+    pub def_lantern: u32
+    /// `MCNT` `def_id` of `torchmaster:invisible_light` (or `0xFFFF_FFFF`).
+    pub def_invisible_light: u32
+    /// Global state IDs for `megatorch` (`[0]` dry, `[1]` waterlogged; `0` when absent).
+    pub st_megatorch: [u32; 2]
+    /// Global state IDs for `dreadlamp` (`[0]` dry, `[1]` waterlogged; `0` when absent).
+    pub st_dreadlamp: [u32; 2]
+    /// Global state IDs for `feral_flare_lantern` (6 facings; `0` when absent).
+    pub st_lantern: [u32; 6]
+    /// Global state ID for `invisible_light` (`0` when absent).
+    pub st_invisible_light: u32
+}
+
+/// Sentinel for an unresolved `MCNT` `def_id`.
+pub const DEF_ID_NONE: u32 = 0xFFFF_FFFFu32
+
+/// Creates an empty unresolved `BlockStateCache`.
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.empty() -> BlockStateCache {
+    BlockStateCache {
+        resolved: false
+        def_megatorch: DEF_ID_NONE
+        def_dreadlamp: DEF_ID_NONE
+        def_lantern: DEF_ID_NONE
+        def_invisible_light: DEF_ID_NONE
+        st_megatorch: [0u32, 0u32]
+        st_dreadlamp: [0u32, 0u32]
+        st_lantern: [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        st_invisible_light: 0u32
+    }
+}
+
+/// Returns `true` when `state_id` represents `torchmaster:megatorch` (any `waterlogged` state).
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.is_megatorch(c: BlockStateCache, state_id: u32) -> bool {
+    if state_id == 0u32 { return false }
+    if c.def_megatorch != DEF_ID_NONE && state_id == marrow.mod_block_state(c.def_megatorch) {
+        return true
+    }
+    (c.st_megatorch[0u64] != 0u32 && state_id == c.st_megatorch[0u64])
+        || (c.st_megatorch[1u64] != 0u32 && state_id == c.st_megatorch[1u64])
+}
+
+/// Returns `true` when `state_id` represents `torchmaster:dreadlamp` (any `waterlogged` state).
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.is_dreadlamp(c: BlockStateCache, state_id: u32) -> bool {
+    if state_id == 0u32 { return false }
+    if c.def_dreadlamp != DEF_ID_NONE && state_id == marrow.mod_block_state(c.def_dreadlamp) {
+        return true
+    }
+    (c.st_dreadlamp[0u64] != 0u32 && state_id == c.st_dreadlamp[0u64])
+        || (c.st_dreadlamp[1u64] != 0u32 && state_id == c.st_dreadlamp[1u64])
+}
+
+/// Returns `true` when `state_id` represents `torchmaster:feral_flare_lantern` (any of the 6 facings).
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.is_lantern(c: BlockStateCache, state_id: u32) -> bool {
+    if state_id == 0u32 { return false }
+    if c.def_lantern != DEF_ID_NONE && state_id == marrow.mod_block_state(c.def_lantern) {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < 6u64 {
+        if c.st_lantern[i] != 0u32 && state_id == c.st_lantern[i] {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `state_id` represents `torchmaster:invisible_light`.
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.is_invisible_light(c: BlockStateCache, state_id: u32) -> bool {
+    if state_id == 0u32 { return false }
+    if c.def_invisible_light != DEF_ID_NONE && state_id == marrow.mod_block_state(c.def_invisible_light) {
+        return true
+    }
+    c.st_invisible_light != 0u32 && state_id == c.st_invisible_light
+}
+
+/// Returns the `LightKind` for `state_id`, or `.None` if it is neither Mega Torch nor Dread Lamp.
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.blocking_kind(c: BlockStateCache, state_id: u32) -> Option<LightKind> {
+    if c.is_megatorch(state_id) { return .Some(.MegaTorch) }
+    if c.is_dreadlamp(state_id) { return .Some(.DreadLamp) }
+    .None
+}
+
+/// Returns the `WorldWrite.set_block` state ID to place `torchmaster:invisible_light`,
+/// preferring `marrow.mod_block_state(def_idx)` (per Marrow porting rule 3) and falling back
+/// to the resolved global `BlockState` ID when running in a `SimHost` without an `MCNT` pack.
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.invisible_light_write_id(c: BlockStateCache) -> Option<u32> {
+    if c.def_invisible_light != DEF_ID_NONE {
+        return .Some(marrow.mod_block_state(c.def_invisible_light))
+    }
+    if c.st_invisible_light != 0u32 {
+        return .Some(c.st_invisible_light)
+    }
+    .None
+}
+
+/// Returns `true` when at least one `megatorch`/`dreadlamp` state ID is known so stale checks are safe.
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.can_verify_kind(c: BlockStateCache, kind: LightKind) -> bool {
+    match kind {
+        .MegaTorch => c.st_megatorch[0u64] != 0u32 || c.st_megatorch[1u64] != 0u32,
+        .DreadLamp => c.st_dreadlamp[0u64] != 0u32 || c.st_dreadlamp[1u64] != 0u32,
+    }
+}
+
+/// Returns `true` when at least one `feral_flare_lantern` state ID is known so stale checks are safe.
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.can_verify_lantern(c: BlockStateCache) -> bool {
+    let i: u64 = 0u64
+    while i < 6u64 {
+        if c.st_lantern[i] != 0u32 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when `invisible_light` can be recognized in `WorldRead.get_block`.
+@budget(max_heap_allocs: 0)
+pub fn BlockStateCache.can_verify_invisible_light(c: BlockStateCache) -> bool {
+    c.st_invisible_light != 0u32 || c.def_invisible_light != DEF_ID_NONE
+}

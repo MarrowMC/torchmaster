@@ -1,0 +1,33 @@
+// Unofficial Marrow port of Xalcon/TorchMaster (MIT).
+// Not made by, endorsed by, or affiliated with the upstream author.
+Mod {
+    id: "torchmaster"
+    name: "Torchmaster (Unofficial Marrow Port)"
+    version: "0.0.1"
+    side: .Both
+    sdk: "^0.3.6"
+    mc: ["26.4.1"]
+    caps: [.Render, .WorldRead, .WorldWrite, .Input, .Hud, .Assets, .Net, .Save]
+    hooks: [
+        .Init,
+        .Shutdown,
+        .ServerTick,
+        .ClientTick,
+        .Input,
+        .PlayerJoin,
+        .PlayerLeave,
+        .BlockPlace,
+        .BlockBreak,
+        .BlockInteract,
+        .WorldLoad,
+        .WorldSave,
+        .WorldRenderInstanced,
+        .Hud2d,
+        .NetC2s,
+        .NetS2c,
+        .ItemAction,
+        .ConfigReload,
+        .CommandExec,
+    ]
+    deps: []
+}
