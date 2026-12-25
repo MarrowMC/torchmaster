@@ -39,6 +39,17 @@ test "content_pack_builds_cleanly_with_exact_shapes_and_tab" {
     assert !content.BlockShapeBox.is_full_cube(megatorch_shape())
     assert !content.BlockShapeBox.is_full_cube(invisible_light_shape())
     assert invisible_light_shape().max_x == 0u8 && invisible_light_shape().max_y == 0u8 && invisible_light_shape().max_z == 0u8
+
+    // Verify BlockSound presets and BLK_AIR in the encoded MCNT pack.
+    assert content.find_block_sound(raw.view_of(), content.id_hash_full(ID_MEGATORCH)) == .Some(.Wood)
+    assert content.find_block_sound(raw.view_of(), content.id_hash_full(ID_DREADLAMP)) == .Some(.Wood)
+    assert content.find_block_sound(raw.view_of(), content.id_hash_full(ID_FERAL_FLARE_LANTERN)) == .Some(.Lantern)
+    assert content.BLK_AIR == (1u32 << 10u32)
+    assert spawn_check_kind_from_u8(marrow.SPAWN_KIND_CHECK) == .Some(.Check)
+    assert spawn_check_kind_from_u8(marrow.SPAWN_KIND_PHANTOM) == .Some(.Phantom)
+    assert spawn_check_kind_from_u8(marrow.SPAWN_KIND_PATROL) == .Some(.Patrol)
+    assert spawn_check_kind_from_u8(marrow.SPAWN_KIND_VILLAGE_SIEGE) == .Some(.VillageSiege)
+    assert spawn_check_kind_from_u8(4u8).is_none()
 }
 
 test "cubic_in_range_exact_boundaries_and_overflow_safety" {

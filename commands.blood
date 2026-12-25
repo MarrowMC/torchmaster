@@ -5,7 +5,7 @@ namespace torchmaster
 // - `/torchmaster`                 (perm_level >= 2, no-op returning 0 / usage)
 // - `/torchmaster torchdump`       (perm_level >= 2, dumps all registered torches/lamps per dimension)
 // - `/torchmaster entitydump`      (perm_level >= 2, dumps registered entities + Dread Lamp & Mega Torch filters)
-// - `/torchmaster try_setup_siege` (perm_level >= 2, awaits `TM-GAP-05` non-reflective siege trigger)
+// - `/torchmaster try_setup_siege` (perm_level >= 2, debug-only; unavailable by Marrow ABI boundary)
 
 /// Minimum vanilla permission level required for `/torchmaster` (`2` = `COMMANDS_GAMEMASTER`, matching `hasPermission(2)`).
 pub const CMD_REQUIRED_PERM: u8 = 2u8

@@ -7,8 +7,8 @@ namespace torchmaster
 //   reused every frame, destroyed in `on_shutdown`).
 // - Translucent scrolling forcefield cube (`GPU_MAT_VFX_ALPHA`, 3000 ms UV slide,
 //   double-sided, depth-tested, depth-write off) + 12-edge wireframe (`Gpu.line_draw`).
-// - 1x1x1 torch location marker cube (`GPU_MAT_VFX_ADDITIVE` on `snap-83aa8ee9`;
-//   see-through-blocks `GPU_MAT_VFX_XRAY` awaits `TM-GAP-04`) + 12-edge wireframe.
+// - 1x1x1 torch location marker cube (`GPU_MAT_VFX_XRAY`, depth-always translucent so
+//   torches remain visible through solid blocks) + 12-edge `BEAM_NO_DEPTH` wireframe.
 // - Per-dimension filtering (no ghost renders in other dimensions) and automatic
 //   pruning when a loaded torch/lamp block has been removed.
 
@@ -20,8 +20,8 @@ pub const OVERLAY_Z_BIAS: f64 = 0.004f64
 pub const OVERLAY_LINE_WIDTH_PX: f32 = 2.0f32
 /// Alpha byte (`0..=255`) applied to the outer volume forcefield quads.
 pub const OVERLAY_VOLUME_ALPHA: u8 = 0x58u8
-/// Alpha byte (`0..=255`) applied to the 1x1x1 torch-location marker quads.
-pub const OVERLAY_MARKER_ALPHA: u8 = 0x48u8
+/// Alpha byte (`0..=255`) applied to the 1x1x1 torch-location marker quads (`GPU_MAT_VFX_XRAY`).
+pub const OVERLAY_MARKER_ALPHA: u8 = 0x70u8
 /// UV scroll period in milliseconds (matches upstream `Util.getMillis() % 3000L / 3000.0F`).
 pub const OVERLAY_SCROLL_PERIOD_MS: u64 = 3000u64
 
@@ -35,7 +35,7 @@ pub struct VolumeRenderCache {
     pub vol_verts: Vec<u8>
     /// Reusable triangle index buffer for outer volume quads.
     pub vol_indices: Vec<u32>
-    /// Reusable 24-byte `RibbonVertex` buffer for 1x1x1 marker quads (`GPU_MAT_VFX_ADDITIVE`).
+    /// Reusable 24-byte `RibbonVertex` buffer for 1x1x1 marker quads (`GPU_MAT_VFX_XRAY`).
     pub loc_verts: Vec<u8>
     /// Reusable triangle index buffer for 1x1x1 marker quads.
     pub loc_indices: Vec<u32>
@@ -208,6 +208,7 @@ priv fn push_edge(
     bx: f32, by: f32, bz: f32,
     col_le: u32,
     width_px: f32,
+    flags: u16,
 ) {
     segs.push(marrow.BeamSegment {
         rel_start: [ax, ay, az]
@@ -216,11 +217,42 @@ priv fn push_edge(
         glow_or_dash: 0.0f32
         rgba_start: col_le
         rgba_end: col_le
-        uv_flags: [marrow.BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16]
+        uv_flags: [marrow.BEAM_PIXEL_WIDTH | flags, 0u16, 0u16, 0u16]
     })
 }
 
-/// Appends the 12 wireframe edges of a camera-relative axis-aligned box.
+/// Appends the 12 wireframe edges of a camera-relative axis-aligned box with extra `BEAM_*` flags.
+pub fn append_wireframe_box_flags(
+    mut segs: Vec<marrow.BeamSegment>,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    rgba: u32,
+    width_px: f32,
+    extra_flags: u16,
+) {
+    let col_le: u32 = marrow.pack_rgba_le(rgba)
+    // Bottom
+    push_edge(mut segs, x0, y0, z0, x1, y0, z0, col_le, width_px, extra_flags)
+    push_edge(mut segs, x1, y0, z0, x1, y0, z1, col_le, width_px, extra_flags)
+    push_edge(mut segs, x1, y0, z1, x0, y0, z1, col_le, width_px, extra_flags)
+    push_edge(mut segs, x0, y0, z1, x0, y0, z0, col_le, width_px, extra_flags)
+    // Top
+    push_edge(mut segs, x0, y1, z0, x1, y1, z0, col_le, width_px, extra_flags)
+    push_edge(mut segs, x1, y1, z0, x1, y1, z1, col_le, width_px, extra_flags)
+    push_edge(mut segs, x1, y1, z1, x0, y1, z1, col_le, width_px, extra_flags)
+    push_edge(mut segs, x0, y1, z1, x0, y1, z0, col_le, width_px, extra_flags)
+    // Vertical
+    push_edge(mut segs, x0, y0, z0, x0, y1, z0, col_le, width_px, extra_flags)
+    push_edge(mut segs, x1, y0, z0, x1, y1, z0, col_le, width_px, extra_flags)
+    push_edge(mut segs, x1, y0, z1, x1, y1, z1, col_le, width_px, extra_flags)
+    push_edge(mut segs, x0, y0, z1, x0, y1, z1, col_le, width_px, extra_flags)
+}
+
+/// Appends the 12 depth-tested wireframe edges of a camera-relative axis-aligned box.
 pub fn append_wireframe_box(
     mut segs: Vec<marrow.BeamSegment>,
     x0: f32,
@@ -232,22 +264,7 @@ pub fn append_wireframe_box(
     rgba: u32,
     width_px: f32,
 ) {
-    let col_le: u32 = marrow.pack_rgba_le(rgba)
-    // Bottom
-    push_edge(mut segs, x0, y0, z0, x1, y0, z0, col_le, width_px)
-    push_edge(mut segs, x1, y0, z0, x1, y0, z1, col_le, width_px)
-    push_edge(mut segs, x1, y0, z1, x0, y0, z1, col_le, width_px)
-    push_edge(mut segs, x0, y0, z1, x0, y0, z0, col_le, width_px)
-    // Top
-    push_edge(mut segs, x0, y1, z0, x1, y1, z0, col_le, width_px)
-    push_edge(mut segs, x1, y1, z0, x1, y1, z1, col_le, width_px)
-    push_edge(mut segs, x1, y1, z1, x0, y1, z1, col_le, width_px)
-    push_edge(mut segs, x0, y1, z1, x0, y1, z0, col_le, width_px)
-    // Vertical
-    push_edge(mut segs, x0, y0, z0, x0, y1, z0, col_le, width_px)
-    push_edge(mut segs, x1, y0, z0, x1, y1, z0, col_le, width_px)
-    push_edge(mut segs, x1, y0, z1, x1, y1, z1, col_le, width_px)
-    push_edge(mut segs, x0, y0, z1, x0, y1, z1, col_le, width_px)
+    append_wireframe_box_flags(mut segs, x0, y0, z0, x1, y1, z1, rgba, width_px, 0u16)
 }
 
 /// Computes the `[0.0, 1.0)` forcefield UV scroll offset from monotonic nanoseconds (3000 ms period).
@@ -335,7 +352,7 @@ pub fn render_volume_overlays(
                 0.0f32, 1.0f32,
                 rgba_with_alpha(base_col, OVERLAY_MARKER_ALPHA),
             )
-            append_wireframe_box(mut cache.segments, x0, y0, z0, x1, y1, z1, base_col, OVERLAY_LINE_WIDTH_PX)
+            append_wireframe_box_flags(mut cache.segments, x0, y0, z0, x1, y1, z1, base_col, OVERLAY_LINE_WIDTH_PX, marrow.BEAM_NO_DEPTH)
         }
         i += 1u64
     }
@@ -354,9 +371,8 @@ pub fn render_volume_overlays(
         )
     }
     if !cache.loc_indices.is_empty() {
-        // Uses GPU_MAT_VFX_ADDITIVE on snap-83aa8ee9; switch to GPU_MAT_VFX_XRAY once TM-GAP-04 lands.
         let _: bool = marrow.Gpu.vfx_draw(
-            marrow.GPU_MAT_VFX_ADDITIVE,
+            marrow.GPU_MAT_VFX_XRAY,
             tid,
             cache.loc_verts.view_of(),
             cache.loc_indices.view_of(),

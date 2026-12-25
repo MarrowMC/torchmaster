@@ -521,3 +521,300 @@ test "sim_min_light_child_prune_rate_limit_s2c_and_input" {
     }
     marrow.sim_close(move sim)
 }
+
+test "sim_entity_spawn_hook_categories_tooltips_xray_and_particles" {
+    let sim = marrow.sim_new()
+    setup_tm_sim(sim)
+    // Player 1 stands at (0.5, 64.0, 2.5) (inside Mega Torch at (0, 64, 0) r=64).
+    add_player(sim, 1u32, 0i32, 0.5f64, 64.0f64, 2.5f64, 20.0f32, marrow.GAME_MODE_SURVIVAL)
+    let h: KnownHashes = KnownHashes.compute()
+
+    // Register 8 entity types + 1:1 packed MobCategory bytes (matching Mc264SpawnHooks.packEntityTypeCategory).
+    let ents: [str; 8] = [
+        "minecraft:zombie",
+        "minecraft:creeper",
+        "minecraft:pig",
+        "minecraft:bat",
+        "minecraft:squid",
+        "minecraft:phantom",
+        "minecraft:pillager",
+        "minecraft:armor_stand",
+    ]
+    let fr: u8 = marrow.ENT_CAT_FLAG_FRIENDLY
+    let pe: u8 = marrow.ENT_CAT_FLAG_PERSISTENT
+    let cats: [u8; 8] = [
+        marrow.MOB_CAT_MONSTER,
+        marrow.MOB_CAT_MONSTER,
+        marrow.MOB_CAT_CREATURE | fr | pe,
+        marrow.MOB_CAT_AMBIENT | fr,
+        marrow.MOB_CAT_WATER_CREATURE | fr,
+        marrow.MOB_CAT_MONSTER,
+        marrow.MOB_CAT_MONSTER,
+        marrow.MOB_CAT_MISC | fr | pe,
+    ]
+    marrow.sim_set_registry_ids(sim, h.registry_entity_type, ents)
+    marrow.sim_set_entity_type_categories(sim, cats)
+
+    let h_zombie: u64 = content.id_hash_full("minecraft:zombie")
+    let h_creeper: u64 = content.id_hash_full("minecraft:creeper")
+    let h_pig: u64 = content.id_hash_full("minecraft:pig")
+    let h_bat: u64 = content.id_hash_full("minecraft:bat")
+    let h_phantom: u64 = content.id_hash_full("minecraft:phantom")
+    let h_pillager: u64 = content.id_hash_full("minecraft:pillager")
+    let h_stand: u64 = content.id_hash_full("minecraft:armor_stand")
+
+    provide { marrow.SimHost(sim) } {
+        marrow.Save.cfg_set("torchmaster.megaTorchEntityBlockListOverrides", "[\"-minecraft:creeper\", \"+minecraft:pig\"]")
+        marrow.Save.cfg_set("torchmaster.dreadLampEntityBlockListOverrides", "[\"-minecraft:bat\"]")
+        on_init()
+        on_world_load()
+
+        // Verify materialized filters from Data.entity_type_categories + overrides.
+        let .Ready { lease: lf } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let slf: [LiveState] = std.Box.view_of_mut<LiveState>(mut lf.value)
+        assert slf[0u64].mega_filter.categories_populated
+        assert slf[0u64].dread_filter.categories_populated
+        assert slf[0u64].mega_filter.contains_hash(h_zombie)
+        assert !slf[0u64].mega_filter.contains_hash(h_creeper)
+        assert slf[0u64].mega_filter.contains_hash(h_pig)
+        assert !slf[0u64].mega_filter.contains_hash(h_stand)
+        assert slf[0u64].dread_filter.contains_hash(h_pig)
+        assert !slf[0u64].dread_filter.contains_hash(h_bat)
+        assert !slf[0u64].dread_filter.contains_hash(h_stand)
+        marrow.state_release<std.Box<LiveState>>(move lf)
+
+        // Non-player `/setblock` placement (`player_id = 0`, simulating `MarrowBlock.onPlace`).
+        place_ev(sim, 0u32, 0i32, 0i32, 64i32, 0i32, ST_MT_DRY, h.megatorch)
+        marrow.sim_set_chunk_loaded(sim, 0i32, 12i32, 0i32, true)
+        place_ev(sim, 0u32, 0i32, 200i32, 64i32, 0i32, ST_DL_DRY, h.dreadlamp)
+
+        // Helper closure-free assertions via sim_set_entity_spawn_event.
+        // 1. Natural zombie inside Mega Torch -> blocked; outside -> allowed; creeper (override -) -> allowed; pig (override +) -> blocked.
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_CHECK, reason: marrow.SPAWN_REASON_NATURAL,
+            category: marrow.MOB_CAT_MONSTER, flags: 0u8, dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_zombie, x: 30.5f64, y: 64.0f64, z: -20.5f64,
+        }))
+        on_entity_spawn()
+        assert marrow.sim_event_cancelled(sim)
+
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_CHECK, reason: marrow.SPAWN_REASON_NATURAL,
+            category: marrow.MOB_CAT_MONSTER, flags: 0u8, dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_zombie, x: 65.5f64, y: 64.0f64, z: 0.5f64,
+        }))
+        on_entity_spawn()
+        assert !marrow.sim_event_cancelled(sim)
+
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_CHECK, reason: marrow.SPAWN_REASON_NATURAL,
+            category: marrow.MOB_CAT_MONSTER, flags: 0u8, dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_creeper, x: 5.5f64, y: 64.0f64, z: 5.5f64,
+        }))
+        on_entity_spawn()
+        assert !marrow.sim_event_cancelled(sim)
+
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_CHECK, reason: marrow.SPAWN_REASON_CHUNK_GENERATION,
+            category: marrow.MOB_CAT_CREATURE, flags: marrow.SPAWN_FLAG_FRIENDLY | marrow.SPAWN_FLAG_CHUNK_GEN,
+            dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_pig, x: 5.5f64, y: 64.0f64, z: 5.5f64,
+        }))
+        on_entity_spawn()
+        assert marrow.sim_event_cancelled(sim)
+
+        // 2. Dread Lamp blocks pig, allows bat (override -), allows zombie, allows armor_stand (MISC).
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_CHECK, reason: marrow.SPAWN_REASON_NATURAL,
+            category: marrow.MOB_CAT_CREATURE, flags: marrow.SPAWN_FLAG_FRIENDLY,
+            dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_pig, x: 210.5f64, y: 64.0f64, z: 0.5f64,
+        }))
+        on_entity_spawn()
+        assert marrow.sim_event_cancelled(sim)
+
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_CHECK, reason: marrow.SPAWN_REASON_NATURAL,
+            category: marrow.MOB_CAT_AMBIENT, flags: marrow.SPAWN_FLAG_FRIENDLY,
+            dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_bat, x: 210.5f64, y: 64.0f64, z: 0.5f64,
+        }))
+        on_entity_spawn()
+        assert !marrow.sim_event_cancelled(sim)
+
+        // 3. Spawner allowed by default, blocked when blockOnlyNaturalSpawns=false; spawn egg & trial spawner always allowed.
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_CHECK, reason: marrow.SPAWN_REASON_SPAWNER,
+            category: marrow.MOB_CAT_MONSTER, flags: 0u8, dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_zombie, x: 2.5f64, y: 64.0f64, z: 2.5f64,
+        }))
+        on_entity_spawn()
+        assert !marrow.sim_event_cancelled(sim)
+
+        marrow.Save.cfg_set("torchmaster.blockOnlyNaturalSpawns", "false")
+        on_config_reload()
+        marrow.sim_set_event_cancelled(sim, false)
+        on_entity_spawn()
+        assert marrow.sim_event_cancelled(sim)
+
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_CHECK, reason: marrow.SPAWN_REASON_SPAWN_ITEM_USE,
+            category: marrow.MOB_CAT_MONSTER, flags: 0u8, dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_zombie, x: 2.5f64, y: 64.0f64, z: 2.5f64,
+        }))
+        on_entity_spawn()
+        assert !marrow.sim_event_cancelled(sim)
+
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_CHECK, reason: marrow.SPAWN_REASON_TRIAL_SPAWNER,
+            category: marrow.MOB_CAT_MONSTER, flags: 0u8, dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_zombie, x: 2.5f64, y: 64.0f64, z: 2.5f64,
+        }))
+        on_entity_spawn()
+        assert !marrow.sim_event_cancelled(sim)
+
+        // 4. Phantom evaluated at player 1's position (0.5, 64, 2.5) even when candidate y=200 is outside r=64!
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_PHANTOM, reason: marrow.SPAWN_REASON_NATURAL,
+            category: marrow.MOB_CAT_MONSTER, flags: 0u8, dim: 0i32, player_id: 1u32, pad: 0u32,
+            entity_type_hash: h_phantom, x: 0.5f64, y: 200.0f64, z: 2.5f64,
+        }))
+        on_entity_spawn()
+        assert marrow.sim_event_cancelled(sim)
+
+        // 5. Patrol leader & VillageSiege (Mega Torch blocks, Dread Lamp does not).
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_PATROL, reason: marrow.SPAWN_REASON_PATROL,
+            category: marrow.MOB_CAT_MONSTER, flags: marrow.SPAWN_FLAG_PATROL_LEADER,
+            dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_pillager, x: 10.5f64, y: 64.0f64, z: 10.5f64,
+        }))
+        on_entity_spawn()
+        assert marrow.sim_event_cancelled(sim)
+
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_VILLAGE_SIEGE, reason: marrow.SPAWN_REASON_EVENT,
+            category: marrow.MOB_CAT_MONSTER, flags: 0u8, dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_zombie, x: 10.5f64, y: 64.0f64, z: 10.5f64,
+        }))
+        on_entity_spawn()
+        assert marrow.sim_event_cancelled(sim)
+
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_VILLAGE_SIEGE, reason: marrow.SPAWN_REASON_EVENT,
+            category: marrow.MOB_CAT_MONSTER, flags: 0u8, dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_zombie, x: 205.5f64, y: 64.0f64, z: 0.5f64,
+        }))
+        on_entity_spawn()
+        assert !marrow.sim_event_cancelled(sim)
+
+        // 6. Already-cancelled event returns early without incrementing blocked_spawn_count.
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_entity_spawn_event(sim, .Some(marrow.EntitySpawnEvent {
+            kind: marrow.SPAWN_KIND_CHECK, reason: marrow.SPAWN_REASON_NATURAL,
+            category: marrow.MOB_CAT_MONSTER, flags: marrow.SPAWN_FLAG_CANCELLED,
+            dim: 0i32, player_id: 0u32, pad: 0u32,
+            entity_type_hash: h_zombie, x: 1.5f64, y: 64.0f64, z: 1.5f64,
+        }))
+        on_entity_spawn()
+        assert !marrow.sim_event_cancelled(sim)
+
+        // 7. Ambient flame/smoke particles emit near player 1 over 60 server ticks.
+        let pt: u64 = 0u64
+        while pt < 60u64 {
+            on_server_tick()
+            pt += 1u64
+        }
+        let spawned_p: Vec<marrow.SimSpawnedParticle> = marrow.sim_spawned_particles(sim)
+        assert spawned_p.len() >= 2u64
+        let saw_flame: bool = false
+        let saw_smoke: bool = false
+        let spi: u64 = 0u64
+        while spi < spawned_p.len() {
+            if spawned_p[spi].particle_hash == h.particle_flame { saw_flame = true }
+            if spawned_p[spi].particle_hash == h.particle_smoke { saw_smoke = true }
+            // Dread Lamp at x=200 is > 32 blocks from player 1, so zero particles there.
+            assert spawned_p[spi].pos.x < 10.0f64
+            spi += 1u64
+        }
+        assert saw_flame && saw_smoke
+
+        // 7b. send_player_message delivers translatable command feedback.
+        marrow.sim_set_event_context(sim, marrow.EventContext { player_id: 1u32, flags: 2u32, ..marrow.event_context_empty() })
+        marrow.sim_set_command_text(sim, "torchmaster torchdump")
+        on_command_exec()
+        let msgs: Vec<marrow.SimPlayerMessage> = marrow.sim_player_messages(sim)
+        assert msgs.len() == 1u64
+        assert msgs[0u64].player_id == 1u32
+        assert msgs[0u64].text == "torchmaster.command.torch_dump.completed"
+        assert (msgs[0u64].kind & marrow.MSG_FLAG_TRANSLATABLE) != 0u8
+
+        // 8. HOOK_ITEM_TOOLTIP emits translatable line for Mega Torch, respects HIDE_TOOLTIP & beginnerTooltips=false.
+        let _: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut st: marrow.SimState| -> u32 {
+            marrow.sim_set_tooltip_context(mut st, .Some(marrow.TooltipContext {
+                item_hash: h.megatorch, count: 1u32, kind: marrow.TOOLTIP_KIND_LINES,
+                ..marrow.tooltip_context_empty()
+            }))
+            0u32
+        })
+        on_item_tooltip()
+        let tt_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+            st.tooltip.lines.len() == 1u64
+                && st.tooltip.lines[0u64].text == "block.torchmaster.megatorch.tooltip"
+                && (st.tooltip.lines[0u64].flags & marrow.TOOLTIP_STYLE_TRANSLATABLE) != 0u8
+        })
+        assert tt_ok
+
+        marrow.Save.cfg_set("torchmaster.beginnerTooltips", "false")
+        on_config_reload()
+        let _: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut st: marrow.SimState| -> u32 {
+            marrow.sim_set_tooltip_context(mut st, .Some(marrow.TooltipContext {
+                item_hash: h.frozen_pearl, count: 1u32, kind: marrow.TOOLTIP_KIND_LINES,
+                ..marrow.tooltip_context_empty()
+            }))
+            0u32
+        })
+        on_item_tooltip()
+        let tt_off: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+            st.tooltip.lines.len()
+        })
+        assert tt_off == 0u64
+
+        // 9. 3D overlay submits GPU_MAT_VFX_XRAY for the 1x1x1 marker cube.
+        let .Ready { lease: lo } = marrow.state_try_claim<std.Box<LiveState>>() else { assert false; return }
+        let slo: [LiveState] = std.Box.view_of_mut<LiveState>(mut lo.value)
+        assert slo[0u64].overlays.set(0i32, 0i32, 64i32, 0i32, 2u8, 64i32, true, true)
+        marrow.state_release<std.Box<LiveState>>(move lo)
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose { dim: 0i32, x: 0.0f64, y: 65.0f64, z: 5.0f64, ..marrow.camera_pose_empty() })
+        on_world_render_instanced()
+        let has_xray: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool {
+            let found: bool = false
+            let i: u64 = 0u64
+            while i < st.vfx.vfx_draws.len() {
+                if st.vfx.vfx_draws[i].material_id == marrow.GPU_MAT_VFX_XRAY {
+                    found = true
+                }
+                i += 1u64
+            }
+            found
+        })
+        assert has_xray
+
+        on_shutdown()
+        marrow.state_drop<std.Box<LiveState>>()
+    }
+    marrow.sim_close(move sim)
+}

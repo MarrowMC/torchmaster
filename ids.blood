@@ -39,6 +39,12 @@ pub const REGISTRY_ENTITY_TYPE: str = "minecraft:entity_type"
 
 /// Sound event played when activating a Frozen Pearl (`SoundEvents.LAVA_EXTINGUISH`).
 pub const SOUND_LAVA_EXTINGUISH: str = "minecraft:block.lava.extinguish"
+/// Vanilla UI button click sound for custom icon buttons.
+pub const SOUND_UI_BUTTON_CLICK: str = "minecraft:ui.button.click"
+/// Vanilla flame particle emitted by Mega Torch and Dread Lamp.
+pub const PARTICLE_FLAME: str = "minecraft:flame"
+/// Vanilla smoke particle emitted by Mega Torch and Dread Lamp.
+pub const PARTICLE_SMOKE: str = "minecraft:smoke"
 /// Frozen Pearl sound volume matching upstream `FrozenPearlItem` (`0.7f`).
 pub const FROZEN_PEARL_SOUND_VOL: f32 = 0.7f32
 /// Frozen Pearl sound pitch matching upstream `FrozenPearlItem` (`0.6f`).
@@ -107,6 +113,12 @@ pub struct KnownHashes {
     pub frozen_pearl: u64
     /// `xxh64("minecraft:block.lava.extinguish", 0)`.
     pub sound_lava_extinguish: u64
+    /// `xxh64("minecraft:ui.button.click", 0)`.
+    pub sound_ui_click: u64
+    /// `xxh64("minecraft:flame", 0)`.
+    pub particle_flame: u64
+    /// `xxh64("minecraft:smoke", 0)`.
+    pub particle_smoke: u64
     /// `xxh64("minecraft:entity_type", 0)`.
     pub registry_entity_type: u64
     /// `xxh64("minecraft:phantom", 0)`.
@@ -144,6 +156,9 @@ pub fn KnownHashes.compute() -> KnownHashes {
         invisible_light: content.id_hash_full(ID_INVISIBLE_LIGHT)
         frozen_pearl: content.id_hash_full(ID_FROZEN_PEARL)
         sound_lava_extinguish: content.id_hash_full(SOUND_LAVA_EXTINGUISH)
+        sound_ui_click: content.id_hash_full(SOUND_UI_BUTTON_CLICK)
+        particle_flame: content.id_hash_full(PARTICLE_FLAME)
+        particle_smoke: content.id_hash_full(PARTICLE_SMOKE)
         registry_entity_type: content.id_hash_full(REGISTRY_ENTITY_TYPE)
         entity_phantom: content.id_hash_full("minecraft:phantom")
         entity_zombie: content.id_hash_full("minecraft:zombie")

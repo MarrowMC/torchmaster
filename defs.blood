@@ -122,9 +122,8 @@ priv fn make_frozen_pearl_def() -> content.ItemDef {
 
 /// Registers all `torchmaster` blocks, shapes, items, and creative tab into `pack`.
 pub fn register_content(mut pack: content.ContentPackBuilder) {
-    // 1. Mega Torch: strength(1.0, 1.0), light 15, COLOR_YELLOW, axe-mineable (no required tool),
-    //    waterloggable (default false), shape (6,0,6..10,16,10).
-    //    Note: BlockSoundSets.WOOD awaits Pillar E `BlockDef` sound-set wiring.
+    // 1. Mega Torch: strength(1.0, 1.0), light 15, COLOR_YELLOW, BlockSoundSets.WOOD,
+    //    axe-mineable (no required tool), waterloggable (default false), shape (6,0,6..10,16,10).
     pack.add_block_with_shape(
         TM_NS,
         PATH_MEGATORCH,
@@ -146,10 +145,11 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         },
         megatorch_shape(),
     )
+    let _: bool = pack.set_block_sound(TM_NS, PATH_MEGATORCH, .Wood)
 
-    // 2. Dread Lamp: strength(1.0, 1.0), light 15, COLOR_BLACK, pickaxe-mineable (no required tool),
-    //    cutout glass inner faces, waterloggable (default false), shape (1,1,1..15,15,15).
-    //    Note: BlockSoundSets.WOOD awaits Pillar E `BlockDef` sound-set wiring.
+    // 2. Dread Lamp: strength(1.0, 1.0), light 15, COLOR_BLACK, BlockSoundSets.WOOD,
+    //    pickaxe-mineable (no required tool), cutout glass inner faces, waterloggable (default false),
+    //    shape (1,1,1..15,15,15).
     pack.add_block_with_shape(
         TM_NS,
         PATH_DREADLAMP,
@@ -171,11 +171,11 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         },
         dreadlamp_shape(),
     )
+    let _: bool = pack.set_block_sound(TM_NS, PATH_DREADLAMP, .Wood)
 
-    // 3. Feral Flare Lantern: strength(1.0, 1.0), light 15, COLOR_YELLOW, pickaxe-mineable
-    //    (no required tool), 6-way `facing = clickedFace.getOpposite()` (`BLK_FACE_CLICKED`),
+    // 3. Feral Flare Lantern: strength(1.0, 1.0), light 15, COLOR_YELLOW, BlockSoundSets.LANTERN,
+    //    pickaxe-mineable (no required tool), 6-way `facing = clickedFace.getOpposite()` (`BLK_FACE_CLICKED`),
     //    non-tickless (`PushReaction.IMMOVEABLE`, matching upstream `EntityBlock`), shape (4,0,4..12,16,12).
-    //    Note: BlockSoundSets.LANTERN awaits Pillar E `BlockDef` sound-set wiring.
     pack.add_block_with_shape(
         TM_NS,
         PATH_FERAL_FLARE_LANTERN,
@@ -197,10 +197,12 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
         },
         feral_flare_lantern_shape(),
     )
+    let _: bool = pack.set_block_sound(TM_NS, PATH_FERAL_FLARE_LANTERN, .Lantern)
 
-    // 4. Invisible Light: light 15, replaceable (blocks & fluids), no collision, explicit empty
-    //    outline/collision/occlusion shape (non-selectable), no item, empty loot table.
-    //    Note: `props.air()` + `RenderShape.INVISIBLE` awaits `TM-GAP-03` (`BLK_AIR`).
+    // 4. Invisible Light: light 15, `BLK_AIR` (replaceable, noCollision, noOcclusion, noLootTable,
+    //    noSound, noTerrainParticles, PushReaction.POPPED, RenderShape.INVISIBLE, empty shapes,
+    //    propagatesSkylightDown, 1.0f shade brightness; survives placement in all-air sections like
+    //    vanilla `Blocks.LIGHT` and stays distinct from air in `ChunkIngest`).
     pack.add_block_with_shape(
         TM_NS,
         PATH_INVISIBLE_LIGHT,
@@ -218,6 +220,7 @@ pub fn register_content(mut pack: content.ContentPackBuilder) {
                 | content.BLK_REPLACEABLE
                 | content.BLK_NO_COLLISION
                 | content.BLK_SUB_BOX_SHAPE
+                | content.BLK_AIR
             state_bits: 0u16
             model_id: 4u32
             loot_table_id: 0u32

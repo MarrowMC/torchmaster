@@ -35,8 +35,7 @@ pub struct OpenSession {
     pub z: i32
 }
 
-/// Last server-emitted command/player feedback record (for tests and diagnostics while
-/// Pillar D `WorldWrite.send_player_message` is pending).
+/// Last server-emitted command/player feedback record (mirrored alongside `WorldWrite.send_player_message`).
 @derive(Eq)
 pub struct NoticeRecord {
     /// Target player entity ID (`0` for console/command block).
@@ -91,6 +90,12 @@ pub struct LiveState {
     pub torch_dump_count: u32
     /// Total `entitydump` executions in this session.
     pub entity_dump_count: u32
+    /// Total entity spawns/sieges cancelled by `on_entity_spawn` in this session.
+    pub blocked_spawn_count: u64
+    /// Round-robin cursor for ambient torch flame/smoke particle emission.
+    pub particle_cursor: u64
+    /// True once a post-load retry of `Data.entity_type_categories` has been attempted.
+    pub cat_retry_done: bool
 }
 
 /// Creates a fresh default `LiveState`.
@@ -117,6 +122,9 @@ pub fn LiveState.new() -> LiveState {
         last_pearl_cleared: 0u32
         torch_dump_count: 0u32
         entity_dump_count: 0u32
+        blocked_spawn_count: 0u64
+        particle_cursor: 0u64
+        cat_retry_done: false
     }
 }
 
@@ -295,10 +303,28 @@ priv fn reload_entity_filters(mut st: LiveState) needs { marrow.Core, marrow.Dat
 
     st.mega_filter.clear()
     st.dread_filter.clear()
-    // Note: automatic population of `mega_filter` / `dread_filter` by `EntityType.getCategory()`
-    // awaits `TM-GAP-02` (`Data.entity_type_categories` / `Data.entity_type_meta`).
-    // Explicit `+`/`-` overrides are validated against `Data.registry_ids("minecraft:entity_type")`
-    // right now and also stored in `force_add`/`force_remove` for category-based `matches_spawn`.
+    // Populate default Mega Torch (!isFriendly) and Dread Lamp (cat != MISC && isFriendly)
+    // filters from `Data.entity_type_categories`, aligned 1:1 with `Data.registry_ids("minecraft:entity_type")`.
+    if !st.known_entity_names.is_empty() {
+        let cat_empty: [u8; 0] = []
+        let cat_total: i64 = marrow.Data.entity_type_categories(mut cat_empty)
+        if cat_total > 0i64 && cat_total.to_u64() == st.known_entity_names.len() {
+            let csz: u64 = cat_total.to_u64()
+            let cbuf: Vec<u8> = Vec.with_capacity<u8>(csz)
+            let ck: u64 = 0u64
+            while ck < csz {
+                cbuf.push(0u8)
+                ck += 1u64
+            }
+            let cgot: i64 = marrow.Data.entity_type_categories(mut cbuf.view_of_mut())
+            if cgot == cat_total {
+                let names_tmp: Vec<str> = std.mem.replace<Vec<str>>(mut st.known_entity_names, Vec.new<str>())
+                populate_filter_from_packed_categories(mut st.mega_filter, names_tmp.view_of(), cbuf.view_of(), true)
+                populate_filter_from_packed_categories(mut st.dread_filter, names_tmp.view_of(), cbuf.view_of(), false)
+                st.known_entity_names = move names_tmp
+            }
+        }
+    }
     let require_known: bool = !st.known_entity_hashes.is_empty()
     let known_h: Vec<u64> = std.mem.replace<Vec<u64>>(mut st.known_entity_hashes, Vec.new<u64>())
     let mt_ov: Vec<str> = std.mem.replace<Vec<str>>(mut st.cfg.mega_torch_overrides, Vec.new<str>())
@@ -544,10 +570,59 @@ priv fn close_sessions_at(mut st: LiveState, dim: i32, x: i32, y: i32, z: i32) n
     }
 }
 
-priv fn notify_sender(mut st: LiveState, player_id: u32, key: str, text: str) needs { marrow.Core } {
-    // Pillar D `WorldWrite.send_player_message` will deliver this directly to `player_id`'s chat.
-    // Never abuse `Admin.broadcast` or `Admin.exec_cmd`.
+priv const DUMP_LINE_MAX_BYTES: u64 = 900u64
+
+priv fn log_str_list_chunked(header: str, items: [str]) needs { marrow.Core } {
+    if items.is_empty() {
+        marrow.Core.log(.Info, "${header} (0): []")
+        return
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(DUMP_LINE_MAX_BYTES + 64u64)
+    b.push_str(header)
+    b.push_str(" (")
+    b.push_u64(items.len())
+    b.push_str("): ")
+    let first_in_line: bool = true
+    let i: u64 = 0u64
+    while i < items.len() {
+        let s: str = items[i]
+        let extra: u64 = if first_in_line { s.len() } else { s.len() + 2u64 }
+        if !first_in_line && b.len() + extra > DUMP_LINE_MAX_BYTES {
+            let line: str = try { b.to_str()? } catch { std.Malformed { .. } => "" }
+            if !line.is_empty() {
+                marrow.Core.log(.Info, line)
+            }
+            b.clear()
+            b.push_str(header)
+            b.push_str(" (cont): ")
+            first_in_line = true
+        }
+        if !first_in_line {
+            b.push_str(", ")
+        }
+        b.push_str(s)
+        first_in_line = false
+        i += 1u64
+    }
+    if !first_in_line {
+        let line: str = try { b.to_str()? } catch { std.Malformed { .. } => "" }
+        if !line.is_empty() {
+            marrow.Core.log(.Info, line)
+        }
+    }
+}
+
+priv fn notify_sender(mut st: LiveState, player_id: u32, key: str, text: str) needs { marrow.Core, marrow.WorldWrite } {
     st.last_notice = NoticeRecord { player_id, key: key.clone(), text: text.clone() }
+    if player_id != 0u32 && !key.is_empty() {
+        let _: bool = marrow.WorldWrite.send_player_message(
+            player_id,
+            marrow.MSG_KIND_SYSTEM | marrow.MSG_FLAG_TRANSLATABLE,
+            key,
+        )
+    } else {
+        let _: bool = marrow.WorldWrite.send_player_message(0u32, marrow.MSG_KIND_SYSTEM, text)
+    }
     marrow.Core.log(.Info, "[torchmaster] ${text}")
 }
 
@@ -908,6 +983,116 @@ priv fn run_stale_lantern_cleanup(mut st: LiveState) needs { marrow.WorldRead, m
     }
 }
 
+priv const PARTICLE_RADIUS_SQ: f64 = 1024.0f64 // 32 blocks (matches vanilla ClientLevel.animateTick outer radius)
+priv const MAX_PARTICLE_PLAYERS: u64 = 32u64
+priv const MAX_PARTICLE_SCAN_PER_TICK: u64 = 64u64
+priv const MAX_PARTICLE_EMITS_PER_TICK: u64 = 16u64
+priv const PARTICLE_EMIT_CHANCE_DENOM: i32 = 8i32 // ~2.5 flame+smoke pairs/sec per nearby torch
+
+priv fn emit_ambient_torch_particles(mut st: LiveState) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if st.lights.total == 0u64 || st.lights.dims.is_empty() {
+        return
+    }
+    let pids: [u32; 32] = [0u32; 32]
+    let pn_raw: u32 = marrow.WorldRead.player_list(mut pids)
+    let pn: u64 = if pn_raw.to_u64() > MAX_PARTICLE_PLAYERS { MAX_PARTICLE_PLAYERS } else { pn_raw.to_u64() }
+    if pn == 0u64 {
+        return
+    }
+    let pdims: [i32; 32] = [0i32; 32]
+    let pxs: [f64; 32] = [0.0f64; 32]
+    let pys: [f64; 32] = [0.0f64; 32]
+    let pzs: [f64; 32] = [0.0f64; 32]
+    let valid_p: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < pn {
+        let pid: u32 = pids[pi]
+        if pid != 0u32 {
+            let pp: marrow.Vec3d = marrow.WorldRead.player_pos(pid)
+            if std.f64.is_finite(pp.x) && std.f64.is_finite(pp.y) && std.f64.is_finite(pp.z) {
+                pdims[valid_p] = marrow.WorldRead.player_dim(pid)
+                pxs[valid_p] = pp.x
+                pys[valid_p] = pp.y
+                pzs[valid_p] = pp.z
+                valid_p += 1u64
+            }
+        }
+        pi += 1u64
+    }
+    if valid_p == 0u64 {
+        return
+    }
+
+    let total: u64 = st.lights.total
+    let budget: u64 = if total < MAX_PARTICLE_SCAN_PER_TICK { total } else { MAX_PARTICLE_SCAN_PER_TICK }
+    let start_flat: u64 = if total <= MAX_PARTICLE_SCAN_PER_TICK { 0u64 } else { st.particle_cursor % total }
+    if total > MAX_PARTICLE_SCAN_PER_TICK {
+        st.particle_cursor = (start_flat + budget) % total
+    }
+
+    let h_smoke: u64 = st.hashes.particle_smoke
+    let h_flame: u64 = st.hashes.particle_flame
+    let zero_v: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+    let rng: u64 = st.rng
+    let emitted: u64 = 0u64
+    let scanned: u64 = 0u64
+    let seen_flat: u64 = 0u64
+    let di: u64 = 0u64
+    while di < st.lights.dims.len() && scanned < budget && emitted < MAX_PARTICLE_EMITS_PER_TICK {
+        let dim: i32 = st.lights.dims[di].dim
+        let ne: u64 = st.lights.dims[di].xs.len()
+        if seen_flat + ne <= start_flat {
+            seen_flat += ne
+            di += 1u64
+            continue
+        }
+        let ei: u64 = if start_flat > seen_flat { start_flat - seen_flat } else { 0u64 }
+        while ei < ne && scanned < budget && emitted < MAX_PARTICLE_EMITS_PER_TICK {
+            scanned += 1u64
+            let lx: i32 = st.lights.dims[di].xs[ei]
+            let ly: i32 = st.lights.dims[di].ys[ei]
+            let lz: i32 = st.lights.dims[di].zs[ei]
+            let kb: u8 = st.lights.dims[di].kinds[ei]
+            ei += 1u64
+
+            if rng_next_int(mut rng, PARTICLE_EMIT_CHANCE_DENOM) != 0i32 {
+                continue
+            }
+            let .Some(kind) = light_kind_from_u8(kb) else { continue }
+            let (ox, oy, oz): (f64, f64, f64) = flame_offset(kind)
+            let fx: f64 = lx.to_f64() + ox
+            let fy: f64 = ly.to_f64() + oy
+            let fz: f64 = lz.to_f64() + oz
+
+            let near: bool = false
+            let k: u64 = 0u64
+            while k < valid_p {
+                if pdims[k] == dim {
+                    let dx: f64 = pxs[k] - fx
+                    let dy: f64 = pys[k] - fy
+                    let dz: f64 = pzs[k] - fz
+                    if dx * dx + dy * dy + dz * dz <= PARTICLE_RADIUS_SQ {
+                        near = true
+                        break
+                    }
+                }
+                k += 1u64
+            }
+            if !near || !marrow.WorldRead.is_loaded(dim, lx >> 4i32, lz >> 4i32) {
+                continue
+            }
+            // count == 0 sends exactly 1 particle with exact velocity delta * speed == (0, 0, 0).
+            let pos: marrow.Vec3d = marrow.Vec3d { x: fx, y: fy, z: fz }
+            let _: bool = marrow.WorldWrite.spawn_particle(dim, h_smoke, pos, zero_v, 0.0f32, 0u32, 0u64, 0u32)
+            let _: bool = marrow.WorldWrite.spawn_particle(dim, h_flame, pos, zero_v, 0.0f32, 0u32, 0u64, 0u32)
+            emitted += 1u64
+        }
+        seen_flat += ne
+        di += 1u64
+    }
+    st.rng = rng
+}
+
 priv fn activate_frozen_pearl(mut st: LiveState, dim: i32, cx: i32, cy: i32, cz: i32) -> u32 needs { marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     // Play `SoundEvents.LAVA_EXTINGUISH`, `SoundSource.BLOCKS` (flags = 0), vol 0.7, pitch 0.6.
     marrow.WorldWrite.play_sound(
@@ -1081,6 +1266,8 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save, marrow.Data } {
     sl[0u64].lights.clear()
     sl[0u64].lanterns.clear()
     sl[0u64].dirty = false
+    sl[0u64].cat_retry_done = false
+    sl[0u64].blocked_spawn_count = 0u64
     sl[0u64].cfg = load_config()
     refresh_def_ids(mut sl[0u64])
     reload_entity_filters(mut sl[0u64])
@@ -1164,6 +1351,10 @@ pub fn on_player_leave() needs { marrow.Core } {
 pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data, marrow.Save, marrow.Net } {
     let .Some(lease) = claim_state() else { return }
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if !sl[0u64].mega_filter.categories_populated && !sl[0u64].cat_retry_done {
+        sl[0u64].cat_retry_done = true
+        reload_entity_filters(mut sl[0u64])
+    }
     if sl[0u64].lights.total == 0u64 && sl[0u64].lanterns.items.is_empty() && sl[0u64].sessions.is_empty() {
         release_state(move lease)
         return
@@ -1172,6 +1363,7 @@ pub fn on_server_tick() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
 
     run_stale_blocking_light_cleanup(mut sl[0u64])
     run_stale_lantern_cleanup(mut sl[0u64])
+    emit_ambient_torch_particles(mut sl[0u64])
 
     // Tick all Feral Flare Lanterns.
     if !sl[0u64].lanterns.items.is_empty() {
@@ -1413,7 +1605,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
                 release_state(move lease)
                 return
             }
-            // Self-register if placed via `/setblock` before `MarrowBlock.onPlace` hook lands.
+            // Idempotent ensure-registered (also handles legacy/pre-existing world blocks).
             if sl[0u64].lights.register(ev.dim, ev.x, ev.y, ev.z, .MegaTorch) {
                 sl[0u64].dirty = true
                 marrow.Save.mark_dirty()
@@ -1512,7 +1704,7 @@ pub fn on_item_action() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite
 }
 
 /// Handles `/torchmaster {torchdump, entitydump, try_setup_siege}` with strict `perm_level >= 2` enforcement.
-pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.Data } {
+pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Data } {
     let ce: marrow.CommandEvent = marrow.current_command_event()
     let cmd: TmCommand = parse_tm_command(ce.text)
     if cmd == .NotOurs {
@@ -1553,15 +1745,13 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.Data } {
             )
         },
         .TorchDump => {
-            marrow.Core.log(.Info, "#################################")
-            marrow.Core.log(.Info, "# Torchmaster Torch Dump Start  #")
-            marrow.Core.log(.Info, "#################################")
+            marrow.Core.log(.Info, "### Torchmaster Torch Dump Start ###")
             let di: u64 = 0u64
             while di < sl[0u64].lights.dims.len() {
                 let dim: i32 = sl[0u64].lights.dims[di].dim
                 let dname: str = resolve_dim_name(dim)
-                marrow.Core.log(.Info, "Torches in dimension ${dname}:")
                 let n: u64 = sl[0u64].lights.dims[di].xs.len()
+                let entries: Vec<str> = Vec.with_capacity<str>(n)
                 let i: u64 = 0u64
                 while i < n {
                     let x: i32 = sl[0u64].lights.dims[di].xs[i]
@@ -1571,15 +1761,14 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.Data } {
                         .Some(k) => light_kind_display_name(k),
                         .None => "Unknown",
                     }
-                    marrow.Core.log(.Info, "  ${label} @ (${x}, ${y}, ${z})")
+                    entries.push("${label} @ (${x}, ${y}, ${z})")
                     i += 1u64
                 }
+                log_str_list_chunked("Torches in ${dname}", entries.view_of())
                 di += 1u64
             }
-            marrow.Core.log(.Info, "Total blocking lights: ${sl[0u64].lights.total}, Feral Flare Lanterns: ${sl[0u64].lanterns.items.len()}, child lights: ${sl[0u64].lanterns.total_child_lights()}")
-            marrow.Core.log(.Info, "#################################")
-            marrow.Core.log(.Info, "# Torchmaster Torch Dump End    #")
-            marrow.Core.log(.Info, "#################################")
+            marrow.Core.log(.Info, "Total blocking lights: ${sl[0u64].lights.total}, Feral Flare Lanterns: ${sl[0u64].lanterns.items.len()}, child lights: ${sl[0u64].lanterns.total_child_lights()}, blocked spawns: ${sl[0u64].blocked_spawn_count}")
+            marrow.Core.log(.Info, "### Torchmaster Torch Dump End ###")
             sl[0u64].torch_dump_count += 1u32
             notify_sender(
                 mut sl[0u64],
@@ -1589,33 +1778,14 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.Data } {
             )
         },
         .EntityDump => {
-            if sl[0u64].known_entity_names.is_empty() {
+            if sl[0u64].known_entity_names.is_empty() || !sl[0u64].mega_filter.categories_populated {
                 reload_entity_filters(mut sl[0u64])
             }
-            marrow.Core.log(.Info, "#################################")
-            marrow.Core.log(.Info, "# Torchmaster Entity Dump Start #")
-            marrow.Core.log(.Info, "#################################")
-            marrow.Core.log(.Info, "List of registered entities (${sl[0u64].known_entity_names.len()}):")
-            let i: u64 = 0u64
-            while i < sl[0u64].known_entity_names.len() {
-                marrow.Core.log(.Info, "  ${sl[0u64].known_entity_names[i]}")
-                i += 1u64
-            }
-            marrow.Core.log(.Info, "Dread Lamp Registry Content (${sl[0u64].dread_filter.names.len()}):")
-            let di: u64 = 0u64
-            while di < sl[0u64].dread_filter.names.len() {
-                marrow.Core.log(.Info, "  ${sl[0u64].dread_filter.names[di]}")
-                di += 1u64
-            }
-            marrow.Core.log(.Info, "Mega Torch Registry Content (${sl[0u64].mega_filter.names.len()}):")
-            let mi: u64 = 0u64
-            while mi < sl[0u64].mega_filter.names.len() {
-                marrow.Core.log(.Info, "  ${sl[0u64].mega_filter.names[mi]}")
-                mi += 1u64
-            }
-            marrow.Core.log(.Info, "#################################")
-            marrow.Core.log(.Info, "# Torchmaster Entity Dump End   #")
-            marrow.Core.log(.Info, "#################################")
+            marrow.Core.log(.Info, "### Torchmaster Entity Dump Start (categories_populated=${sl[0u64].mega_filter.categories_populated}) ###")
+            log_str_list_chunked("Registered entities", sl[0u64].known_entity_names.view_of())
+            log_str_list_chunked("Dread Lamp Registry", sl[0u64].dread_filter.names.view_of())
+            log_str_list_chunked("Mega Torch Registry", sl[0u64].mega_filter.names.view_of())
+            marrow.Core.log(.Info, "### Torchmaster Entity Dump End ###")
             sl[0u64].entity_dump_count += 1u32
             notify_sender(
                 mut sl[0u64],
@@ -1625,13 +1795,14 @@ pub fn on_command_exec() needs { marrow.Core, marrow.WorldRead, marrow.Data } {
             )
         },
         .TrySetupSiege => {
-            // Upstream uses reflection on `ServerLevel.customSpawners` / `VillageSiege`.
-            // Awaits `TM-GAP-05` non-reflective host trigger; report honestly without faking.
+            // Upstream pokes vanilla's private `VillageSiege.State` FSM via reflection.
+            // Marrow intentionally keeps that private FSM out of the SDK v3 ABI; village
+            // siege blocking itself is active via `HOOK_ENTITY_SPAWN` (`SPAWN_KIND_VILLAGE_SIEGE`).
             notify_sender(
                 mut sl[0u64],
                 ce.sender_id,
                 "torchmaster.command.try_setup_siege.unavailable",
-                "Village siege trigger is not available on this Marrow runtime",
+                "try_setup_siege is a debug-only command and is unavailable on Marrow. Village siege blocking still works automatically.",
             )
         },
     }
@@ -1776,6 +1947,14 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Assets, marrow.Net } {
             }
         },
         .CycleVolumeColor => {
+            let _: bool = marrow.Ui.play_client_sound(
+                sl[0u64].hashes.sound_ui_click,
+                marrow.SOUND_SOURCE_UI,
+                0.25f32,
+                1.0f32,
+                true,
+                marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+            )
             if sl[0u64].overlays.get(u.dim, u.x, u.y, u.z) is .Some(info) {
                 let next_c: u8 = (info.color_index + 1u8) % 12u8
                 let _: bool = sl[0u64].overlays.set(
@@ -1785,6 +1964,14 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Assets, marrow.Net } {
             }
         },
         .ToggleLanternLos => {
+            let _: bool = marrow.Ui.play_client_sound(
+                sl[0u64].hashes.sound_ui_click,
+                marrow.SOUND_SOURCE_UI,
+                0.25f32,
+                1.0f32,
+                true,
+                marrow.Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 },
+            )
             send_c2s(ch_c2s, .ToggleLanternLos { dim: u.dim, x: u.x, y: u.y, z: u.z })
         },
         .Close => {
@@ -1814,4 +2001,109 @@ pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu, marrow.World
     sl[0u64].overlays = move ov
     sl[0u64].render = move rc
     release_state(move lease)
+}
+
+/// Zero-allocation server-side spawn-interception hook (`HOOK_ENTITY_SPAWN`, bit 54).
+/// Covers `NaturalSpawner` (natural + chunk generation), `BaseSpawner`, `SpawnUtil`,
+/// `Zombie` reinforcements, `TrialSpawner`, `EntityType.spawn`, `PhantomSpawner`,
+/// `PatrolSpawner`, and `VillageSiege.tryToSetupSiege`.
+pub fn on_entity_spawn() needs { marrow.Core, marrow.WorldRead } {
+    let .Some(ev) = marrow.WorldRead.entity_spawn_event() else {
+        return
+    }
+    if (ev.flags & marrow.SPAWN_FLAG_CANCELLED) != 0u8 {
+        return
+    }
+    let .Some(kind) = spawn_check_kind_from_u8(ev.kind) else {
+        return
+    }
+    let .Some(reason) = spawn_reason_from_u8(ev.reason) else {
+        return
+    }
+    let .Some(cat) = mob_category_from_u8(ev.category) else {
+        return
+    }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
+        return
+    }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    if sl[0u64].lights.total == 0u64 {
+        release_state(move lease)
+        return
+    }
+    let prior: SpawnPriorResult = if (ev.flags & marrow.SPAWN_FLAG_ALLOWED) != 0u8 {
+        .Allow
+    } else {
+        .Default
+    }
+    // Upstream `onPlayerSpawnPhantoms` evaluates against the target player's position.
+    let (sx, sy, sz): (f64, f64, f64) = if kind == .Phantom && ev.player_id != 0u32 {
+        match marrow.WorldRead.player_pose(ev.player_id) {
+            .Some((pp, _yaw, _pitch)) => {
+                if std.f64.is_finite(pp.x) && std.f64.is_finite(pp.y) && std.f64.is_finite(pp.z) {
+                    (pp.x, pp.y, pp.z)
+                } else {
+                    (ev.x, ev.y, ev.z)
+                }
+            },
+            .None => (ev.x, ev.y, ev.z),
+        }
+    } else {
+        (ev.x, ev.y, ev.z)
+    }
+    let blocked: bool = evaluate_spawn_event(
+        sl[0u64].lights,
+        sl[0u64].mega_filter,
+        sl[0u64].dread_filter,
+        sl[0u64].cfg,
+        kind,
+        reason,
+        prior,
+        ev.entity_type_hash,
+        cat,
+        ev.dim,
+        sx,
+        sy,
+        sz,
+    )
+    if blocked {
+        marrow.Core.cancel_event()
+        sl[0u64].blocked_spawn_count += 1u64
+        if sl[0u64].cfg.enable_debug_logging {
+            marrow.Core.log(
+                .Info,
+                "[torchmaster] Blocked spawn kind=${ev.kind} reason=${ev.reason} cat=${ev.category} dim=${ev.dim} pos=(${floor_block_coord(sx)},${floor_block_coord(sy)},${floor_block_coord(sz)})",
+            )
+        }
+    }
+    release_state(move lease)
+}
+
+/// Client-side item tooltip hook (`HOOK_ITEM_TOOLTIP`, bit 50): appends the localized
+/// `*.tooltip` line on Mega Torch, Dread Lamp, Feral Flare Lantern, and Frozen Pearl
+/// when `torchmaster.beginnerTooltips` is enabled.
+pub fn on_item_tooltip() needs { marrow.Core, marrow.Ui } {
+    let .Some(ctx) = marrow.Ui.tooltip_context() else {
+        return
+    }
+    if ctx.kind != marrow.TOOLTIP_KIND_LINES {
+        return
+    }
+    if (ctx.flags & marrow.TOOLTIP_FLAG_HIDE_TOOLTIP) != 0u32 {
+        return
+    }
+    let .Ready { lease } = marrow.state_try_claim<std.Box<LiveState>>() else {
+        return
+    }
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value)
+    let enabled: bool = sl[0u64].cfg.beginner_tooltips
+    let key: str = if enabled { tooltip_key_for_item(sl[0u64].hashes, ctx.item_hash) } else { "" }
+    release_state(move lease)
+    if !key.is_empty() {
+        let _: bool = marrow.Ui.tooltip_add_line(
+            key,
+            0xAAAA_AAFFu32,
+            marrow.TOOLTIP_STYLE_TRANSLATABLE | marrow.TOOLTIP_STYLE_AFTER_TITLE,
+        )
+    }
 }
